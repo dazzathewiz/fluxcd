@@ -1,0 +1,292 @@
+{
+  "name": "reloader chart 2.2.20 -> 2.2.21, default values. Trimmed to the reloader Deployment: beyond chart labels, its only change is a version label, on the Deployment and its pod template, moving from the old appVersion to the new one.",
+  "source": "helm template reloader <chart> -n flux-system --include-crds --skip-tests --kube-version v1.34.12+k3s1, chart from https://stakater.github.io/stakater-charts, default values",
+  "render": {
+    "old": {
+      "chart_version": "2.2.20",
+      "app_version": "v1.4.24",
+      "docs": [
+        {
+          "apiVersion": "apps/v1",
+          "kind": "Deployment",
+          "metadata": {
+            "annotations": {
+              "meta.helm.sh/release-namespace": "flux-system",
+              "meta.helm.sh/release-name": "reloader"
+            },
+            "labels": {
+              "app": "reloader-reloader",
+              "release": "reloader",
+              "app.kubernetes.io/name": "reloader",
+              "app.kubernetes.io/instance": "reloader",
+              "helm.sh/chart": "reloader-2.2.20",
+              "chart": "reloader-2.2.20",
+              "heritage": "Helm",
+              "app.kubernetes.io/managed-by": "Helm",
+              "app.kubernetes.io/version": "v1.4.24",
+              "group": "com.stakater.platform",
+              "provider": "stakater",
+              "version": "v1.4.24"
+            },
+            "name": "reloader-reloader",
+            "namespace": "flux-system"
+          },
+          "spec": {
+            "replicas": 1,
+            "revisionHistoryLimit": 2,
+            "selector": {
+              "matchLabels": {
+                "app": "reloader-reloader",
+                "release": "reloader"
+              }
+            },
+            "template": {
+              "metadata": {
+                "labels": {
+                  "app": "reloader-reloader",
+                  "release": "reloader",
+                  "app.kubernetes.io/name": "reloader",
+                  "app.kubernetes.io/instance": "reloader",
+                  "helm.sh/chart": "reloader-2.2.20",
+                  "chart": "reloader-2.2.20",
+                  "heritage": "Helm",
+                  "app.kubernetes.io/managed-by": "Helm",
+                  "app.kubernetes.io/version": "v1.4.24",
+                  "group": "com.stakater.platform",
+                  "provider": "stakater",
+                  "version": "v1.4.24"
+                }
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "image": "ghcr.io/stakater/reloader:v1.4.24",
+                    "imagePullPolicy": "IfNotPresent",
+                    "name": "reloader-reloader",
+                    "env": [
+                      {
+                        "name": "GOMAXPROCS",
+                        "valueFrom": {
+                          "resourceFieldRef": {
+                            "resource": "limits.cpu",
+                            "divisor": "1"
+                          }
+                        }
+                      },
+                      {
+                        "name": "GOMEMLIMIT",
+                        "valueFrom": {
+                          "resourceFieldRef": {
+                            "resource": "limits.memory",
+                            "divisor": "1"
+                          }
+                        }
+                      },
+                      {
+                        "name": "RELOADER_NAMESPACE",
+                        "valueFrom": {
+                          "fieldRef": {
+                            "fieldPath": "metadata.namespace"
+                          }
+                        }
+                      },
+                      {
+                        "name": "RELOADER_DEPLOYMENT_NAME",
+                        "value": "reloader-reloader"
+                      }
+                    ],
+                    "ports": [
+                      {
+                        "name": "http",
+                        "containerPort": 9090
+                      }
+                    ],
+                    "livenessProbe": {
+                      "httpGet": {
+                        "path": "/live",
+                        "port": "http"
+                      },
+                      "timeoutSeconds": 5,
+                      "failureThreshold": 5,
+                      "periodSeconds": 10,
+                      "successThreshold": 1,
+                      "initialDelaySeconds": 10
+                    },
+                    "readinessProbe": {
+                      "httpGet": {
+                        "path": "/metrics",
+                        "port": "http"
+                      },
+                      "timeoutSeconds": 5,
+                      "failureThreshold": 5,
+                      "periodSeconds": 10,
+                      "successThreshold": 1,
+                      "initialDelaySeconds": 10
+                    },
+                    "securityContext": {},
+                    "args": [
+                      "--log-level=info"
+                    ]
+                  }
+                ],
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 65534,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "serviceAccountName": "reloader-reloader"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "new": {
+      "chart_version": "2.2.21",
+      "app_version": "v1.4.25",
+      "docs": [
+        {
+          "apiVersion": "apps/v1",
+          "kind": "Deployment",
+          "metadata": {
+            "annotations": {
+              "meta.helm.sh/release-namespace": "flux-system",
+              "meta.helm.sh/release-name": "reloader"
+            },
+            "labels": {
+              "app": "reloader-reloader",
+              "release": "reloader",
+              "app.kubernetes.io/name": "reloader",
+              "app.kubernetes.io/instance": "reloader",
+              "helm.sh/chart": "reloader-2.2.21",
+              "chart": "reloader-2.2.21",
+              "heritage": "Helm",
+              "app.kubernetes.io/managed-by": "Helm",
+              "app.kubernetes.io/version": "v1.4.25",
+              "group": "com.stakater.platform",
+              "provider": "stakater",
+              "version": "v1.4.25"
+            },
+            "name": "reloader-reloader",
+            "namespace": "flux-system"
+          },
+          "spec": {
+            "replicas": 1,
+            "revisionHistoryLimit": 2,
+            "selector": {
+              "matchLabels": {
+                "app": "reloader-reloader",
+                "release": "reloader"
+              }
+            },
+            "template": {
+              "metadata": {
+                "labels": {
+                  "app": "reloader-reloader",
+                  "release": "reloader",
+                  "app.kubernetes.io/name": "reloader",
+                  "app.kubernetes.io/instance": "reloader",
+                  "helm.sh/chart": "reloader-2.2.21",
+                  "chart": "reloader-2.2.21",
+                  "heritage": "Helm",
+                  "app.kubernetes.io/managed-by": "Helm",
+                  "app.kubernetes.io/version": "v1.4.25",
+                  "group": "com.stakater.platform",
+                  "provider": "stakater",
+                  "version": "v1.4.25"
+                }
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "image": "ghcr.io/stakater/reloader:v1.4.25",
+                    "imagePullPolicy": "IfNotPresent",
+                    "name": "reloader-reloader",
+                    "env": [
+                      {
+                        "name": "GOMAXPROCS",
+                        "valueFrom": {
+                          "resourceFieldRef": {
+                            "resource": "limits.cpu",
+                            "divisor": "1"
+                          }
+                        }
+                      },
+                      {
+                        "name": "GOMEMLIMIT",
+                        "valueFrom": {
+                          "resourceFieldRef": {
+                            "resource": "limits.memory",
+                            "divisor": "1"
+                          }
+                        }
+                      },
+                      {
+                        "name": "RELOADER_NAMESPACE",
+                        "valueFrom": {
+                          "fieldRef": {
+                            "fieldPath": "metadata.namespace"
+                          }
+                        }
+                      },
+                      {
+                        "name": "RELOADER_DEPLOYMENT_NAME",
+                        "value": "reloader-reloader"
+                      }
+                    ],
+                    "ports": [
+                      {
+                        "name": "http",
+                        "containerPort": 9090
+                      }
+                    ],
+                    "livenessProbe": {
+                      "httpGet": {
+                        "path": "/live",
+                        "port": "http"
+                      },
+                      "timeoutSeconds": 5,
+                      "failureThreshold": 5,
+                      "periodSeconds": 10,
+                      "successThreshold": 1,
+                      "initialDelaySeconds": 10
+                    },
+                    "readinessProbe": {
+                      "httpGet": {
+                        "path": "/metrics",
+                        "port": "http"
+                      },
+                      "timeoutSeconds": 5,
+                      "failureThreshold": 5,
+                      "periodSeconds": 10,
+                      "successThreshold": 1,
+                      "initialDelaySeconds": 10
+                    },
+                    "securityContext": {},
+                    "args": [
+                      "--log-level=info"
+                    ]
+                  }
+                ],
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 65534,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "serviceAccountName": "reloader-reloader"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "level": "clean",
+    "findings": []
+  }
+}

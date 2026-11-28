@@ -921,7 +921,10 @@ to 2 connections. It has `SELECT, UPDATE` on `render_requests` and `INSERT` on
 renders. `classifyRender` keys objects by `apiVersion/kind/namespace/name` and
 drops noise: the `helm.sh/chart`, `app.kubernetes.io/version` and `chart`
 labels, `checksum/*` annotations, and an image tag that moves exactly from the
-old `appVersion` to the new one. Then:
+old `appVersion` to the new one. Any label or annotation, on an object or its
+pod template, whose value moves exactly from the old `appVersion` to the new
+one (with or without a leading `v`) is noise too, whatever its key. Any other
+change to that key counts. Then:
 
 | Difference | Level |
 | --- | --- |
@@ -937,7 +940,7 @@ digests and the classification. Pending, `failed` and `unsupported` are
 
 **In the comment.** The triage comment gets one line, built from fixed
 templates and checked by the redaction filter with the rest of the comment:
-`R11 (shadow, not used): <level> — <findings>`, or `not run yet` / `not run`
+`R11: <level> — <findings>` (`R11 (shadow, not used): …` in shadow mode), or `not run yet` / `not run`
 with a reason. A render usually finishes after the PR was triaged, so the line
 is worked out on every run that reads the PR, and the comment is edited in
 place when it changes. A render that finished since the last run makes the next
@@ -948,14 +951,15 @@ read about once.
 
 **`r11_mode`** in `config.yaml`:
 
-- `shadow` (shipped): the line is shown, and the verdict is computed exactly as
+- `shadow`: the line is shown, and the verdict is computed exactly as
   without R11.
-- `on`: a `review` or `deep-review` result raises the verdict to that level,
+- `on` (shipped): a `review` or `deep-review` result raises the verdict to that level,
   never lowers it. A render that finishes after triage raises the published
   verdict on the next run, like any escalation. Not run changes nothing.
 
-Turning it on is a one-line PR, and re-triages open PRs like any `config.yaml`
-change.
+It ran in shadow until every open chart PR's shadow result was reviewed, and
+is now `on`. Changing the mode is a one-line PR, and re-triages open PRs like
+any `config.yaml` change.
 
 **Testing a render locally.** `RENDER_DRY_RUN=1 RENDER_REQUESTS=<file> sh
 triage/render.sh` takes one request per line as JSON, skips the database, and
@@ -963,8 +967,9 @@ prints each result (status, digests, `appVersion`s and both renders) as one JSON
 line, ready for `classifyRender`. It needs `helm`, `yq` and `wget`, and no
 database.
 
-**Rollback** is `git revert`: the CronJob, its Secret and its network policy
-are pruned. The tables and the role stay behind, unused.
+**Rollback** is `git revert`. Reverting the commit that switched it on puts
+R11 back into shadow mode. Reverting R11 itself prunes the CronJob, its Secret
+and its network policy. The tables and the role stay behind, unused.
 
 ## Rules drift
 

@@ -23,7 +23,9 @@ const withR11 = (text, mode) => {
   return text.replace(R11_LINE, `r11_mode: "${mode}"`);
 };
 const withWriteMode = (text, mode) => text.replace(/^write_mode: .*$/m, `write_mode: "${mode}"`);
-const CONFIG = rules.loadConfig(CONFIG_TEXT);
+// The tests below pin each mode; config.yaml ships with r11_mode on.
+const SHADOW_TEXT = withR11(CONFIG_TEXT, 'shadow');
+const CONFIG = rules.loadConfig(SHADOW_TEXT);
 const ON = rules.loadConfig(withR11(CONFIG_TEXT, 'on'));
 const squash = (s) => s.replace(/\s+/g, ' ');
 const node = (name) => h.nodeOf(h.POLL, name);
@@ -67,6 +69,53 @@ test('classifyRender: the rook-ceph 1.21.0 -> 1.21.1 render pair is deep-review 
   assert.equal(op(fx.render.old.docs).length, 1);
   assert.equal(rules.classifyRender(op(fx.render.old.docs), op(fx.render.new.docs), { oldAppVersion: 'v1.21.0', newAppVersion: 'v1.21.1' }).level, 'clean');
   assert.notEqual(JSON.stringify(op(fx.render.old.docs)), JSON.stringify(op(fx.render.new.docs)), 'the raw docs do differ');
+});
+
+test('classifyRender: the reloader 2.2.20 -> 2.2.21 pair is clean: its version label moves with the appVersion', () => {
+  const fx = JSON.parse(read('triage/fixtures/reloader-appversion-label.json'));
+  const apps = { oldAppVersion: fx.render.old.app_version, newAppVersion: fx.render.new.app_version };
+  const c = rules.classifyRender(fx.render.old.docs, fx.render.new.docs, apps);
+  assert.equal(c.level, fx.expect.level);
+  assert.deepEqual(c.findings, fx.expect.findings);
+  assert.notEqual(JSON.stringify(fx.render.old.docs), JSON.stringify(fx.render.new.docs), 'the raw docs do differ');
+  // The same label set to an unrelated value counts, on either metadata.
+  const relabel = (where, value) => {
+    const docs = JSON.parse(JSON.stringify(fx.render.new.docs));
+    const md = where === 'pod' ? docs[0].spec.template.metadata : docs[0].metadata;
+    md.labels.version = value;
+    return rules.classifyRender(fx.render.old.docs, docs, apps);
+  };
+  assert.deepEqual(relabel('object', 'unrelated'), { level: 'review', findings: ['Deployment changed'], docs: { old: 1, new: 1 } });
+  assert.deepEqual(relabel('pod', 'unrelated'), { level: 'review', findings: ['Deployment pod template changed'], docs: { old: 1, new: 1 } });
+});
+
+test('classifyRender: a label or annotation moving old appVersion -> new appVersion is noise, any key, v or not', () => {
+  const dep = (app, labels, annotations, podLabels) => {
+    const d = deployment({ chart: app === '2.2.20' ? '1.0.0' : '1.0.1', app, labels });
+    d.metadata.annotations = annotations;
+    Object.assign(d.spec.template.metadata.labels, podLabels);
+    d.spec.template.spec.containers[0].image = 'example.invalid/app:fixed';
+    return d;
+  };
+  const run = (o, n, apps) => rules.classifyRender([o], [n], apps || { oldAppVersion: '2.2.20', newAppVersion: '2.2.21' });
+  // v on the label, bare appVersion; a bare label, v appVersion; an annotation.
+  assert.equal(run(dep('2.2.20', { version: 'v2.2.20' }, { 'example.invalid/rev': '2.2.20' }, { release: 'v2.2.20' }),
+    dep('2.2.21', { version: 'v2.2.21' }, { 'example.invalid/rev': '2.2.21' }, { release: 'v2.2.21' })).level, 'clean');
+  assert.equal(run(dep('2.2.20', { version: '2.2.20' }), dep('2.2.21', { version: '2.2.21' }), { oldAppVersion: 'v2.2.20', newAppVersion: 'v2.2.21' }).level, 'clean');
+  // Not the new appVersion: it counts.
+  assert.deepEqual(run(dep('2.2.20', { version: '2.2.20' }), dep('2.2.21', { version: '2.2.22' })).findings, ['Deployment changed']);
+  assert.deepEqual(run(dep('2.2.20', {}, {}, { version: 'v2.2.20' }), dep('2.2.21', {}, {}, { version: 'v2.2.22' })).findings, ['Deployment pod template changed']);
+  // Added or removed alongside the move: it counts.
+  assert.deepEqual(run(dep('2.2.20', {}), dep('2.2.21', { version: '2.2.21' })).findings, ['Deployment changed']);
+  // Unchanged while the appVersion moved: still equal.
+  assert.equal(run(dep('2.2.20', { version: '2.2.20' }), dep('2.2.21', { version: '2.2.20' })).level, 'clean');
+});
+
+test('classifyRender: an image tag that is not the appVersion is still a new image', () => {
+  const img = (tag) => [deployment({ chart: '1', app: '1.4.0', image: `example.invalid/app:${tag}` })];
+  const c = rules.classifyRender(img('ce-latest-ee-2.33.0'), img('ce-latest-ee-2.33.1'), { oldAppVersion: '1.4.0', newAppVersion: '1.4.1' });
+  assert.deepEqual(c.findings, ['new image']);
+  assert.equal(c.level, 'review');
 });
 
 test('classifyRender: chart labels, checksum annotations and an appVersion image tag move are clean', () => {
@@ -297,8 +346,8 @@ test('shadow: R11 is recorded and the verdict is exactly what it is without it',
   assert.deepEqual([withRender.verdict, withRender.reasons], [without.verdict, without.reasons]);
   const r11 = withRender.checks.find((c) => c.id === 'R11');
   assert.deepEqual([r11.result, r11.level, r11.shadow], ['flag', 'deep-review', true]);
-  assert.equal(CONFIG.r11_mode, 'shadow', 'shipped in shadow');
-  assert.match(CONFIG_TEXT, /^r11_mode: "shadow"$/m, 'quoted');
+  assert.equal(rules.loadConfig(CONFIG_TEXT).r11_mode, 'on', 'shipped on');
+  assert.match(CONFIG_TEXT, /^r11_mode: "on"$/m, 'quoted');
 });
 
 test('on: R11 raises the verdict, never lowers it', async () => {
@@ -393,7 +442,7 @@ const external = async (o) => {
 test('poll: a chart bump queues one request; the finished render reaches the comment in place, once', async () => {
   const db = h.newDb();
   const gh = readOnlyGithub();
-  const opts = { db, github: gh.github, repo: REPO, ruleset: 'r1.c1', config: withWriteMode(CONFIG_TEXT, 'off'), patterns: ['/example-private-term/'], external };
+  const opts = { db, github: gh.github, repo: REPO, ruleset: 'r1.c1', config: withWriteMode(SHADOW_TEXT, 'off'), patterns: ['/example-private-term/'], external };
   const r1 = await h.runPoll(opts);
   assert.equal(r1.runItem.render_requests, 1);
   assert.equal(db.render_requests.length, 1);

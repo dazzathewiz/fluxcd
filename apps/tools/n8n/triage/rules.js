@@ -1572,29 +1572,42 @@ function renderKey(d) {
   return `${d.apiVersion || ''}/${d.kind || ''}/${m.namespace || ''}/${m.name || ''}`;
 }
 
-// A copy of one rendered object without the noise.
-function normaliseRender(doc, appVersion) {
+// A copy of one rendered object without the noise. peer, when given, is the
+// same object from the other render, {doc, appVersion}: a label or annotation
+// whose value is this side's appVersion and, at the same key, the peer's
+// appVersion (with or without a leading v) is dropped, whatever its key.
+function normaliseRender(doc, appVersion, peer) {
   const out = JSON.parse(JSON.stringify(doc));
-  const walk = (o) => {
-    if (Array.isArray(o)) { o.forEach(walk); return; }
+  const peerApp = peer ? peer.appVersion : null;
+  const isApp = (v, app) => typeof v === 'string' && !!app && stripV(v) === stripV(app);
+  const dropMoves = (map, peerMap) => {
+    if (!peerMap || typeof peerMap !== 'object') return;
+    for (const k of Object.keys(map)) if (isApp(map[k], appVersion) && isApp(peerMap[k], peerApp)) delete map[k];
+  };
+  const walk = (o, p) => {
+    if (Array.isArray(o)) { o.forEach((x, i) => walk(x, Array.isArray(p) ? p[i] : undefined)); return; }
     if (!o || typeof o !== 'object') return;
+    const q = p && typeof p === 'object' && !Array.isArray(p) ? p : {};
     const md = o.metadata;
     if (md && typeof md === 'object' && !Array.isArray(md)) {
+      const pmd = q.metadata && typeof q.metadata === 'object' ? q.metadata : {};
       if (md.labels && typeof md.labels === 'object') {
         for (const l of RENDER_NOISE_LABELS) delete md.labels[l];
+        dropMoves(md.labels, pmd.labels);
         if (!Object.keys(md.labels).length) delete md.labels;
       }
       if (md.annotations && typeof md.annotations === 'object') {
         for (const k of Object.keys(md.annotations)) if (k.startsWith('checksum/')) delete md.annotations[k];
+        dropMoves(md.annotations, pmd.annotations);
         if (!Object.keys(md.annotations).length) delete md.annotations;
       }
     }
     for (const [k, v] of Object.entries(o)) {
       if (k === 'image' && typeof v === 'string') o[k] = appVersionImage(v, appVersion);
-      else walk(v);
+      else walk(v, q[k]);
     }
   };
-  walk(out);
+  walk(out, peer ? peer.doc : undefined);
   return out;
 }
 
@@ -1669,13 +1682,21 @@ function classifyRender(oldDocs, newDocs, opts) {
     note('review', !newOk && oldOk ? 'new chart failed to render' : oldOk || newOk ? 'old chart failed to render' : 'neither chart rendered');
     return finish({ old: oldOk ? oldDocs.length : null, new: newOk ? newDocs.length : null });
   }
-  const index = (docs, app) => {
+  const raw = (docs) => {
     const m = new Map();
-    for (const d of docs) if (d && typeof d === 'object' && !Array.isArray(d) && d.kind) m.set(renderKey(d), normaliseRender(d, app));
+    for (const d of docs) if (d && typeof d === 'object' && !Array.isArray(d) && d.kind) m.set(renderKey(d), d);
     return m;
   };
-  const a = index(oldDocs, o.oldAppVersion);
-  const b = index(newDocs, o.newAppVersion);
+  // Each object is normalised against the same object in the other render.
+  const index = (mine, theirs, app, theirApp) => {
+    const m = new Map();
+    for (const [k, d] of mine) m.set(k, normaliseRender(d, app, theirs.has(k) ? { doc: theirs.get(k), appVersion: theirApp } : null));
+    return m;
+  };
+  const rawA = raw(oldDocs);
+  const rawB = raw(newDocs);
+  const a = index(rawA, rawB, o.oldAppVersion, o.newAppVersion);
+  const b = index(rawB, rawA, o.newAppVersion, o.oldAppVersion);
   const kinds = (m) => new Set(Array.from(m.values()).map((d) => d.kind));
   const kindsA = kinds(a);
   const kindsB = kinds(b);
