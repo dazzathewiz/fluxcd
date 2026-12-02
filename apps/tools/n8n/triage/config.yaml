@@ -178,6 +178,16 @@ verdict_labels:
 outcome_labels: [merge, merge-watched]
 status_context: "pr-triage/verdict"
 
+# A second status the App sets on each triaged head SHA: success for a
+# low-risk container image update in automerge_paths, or for a merge label
+# the repo owner applied after the commit; failure otherwise.
+automerge_context: "pr-triage/automerge-eligible"
+automerge_paths: [apps/]
+# An owner's merge label never makes a PR touching these eligible.
+approval_excluded_paths: [infrastructure/, clusters/, cluster-config/, global/, orchestration/]
+# A person's label: on a PR, the status is failure. The App never sets it.
+no_automerge_label: "no-automerge"
+
 # The GitHub App that writes them. Its own label events and comments are
 # the ones by <app_slug>[bot].
 app_slug: dtw-pr-triage

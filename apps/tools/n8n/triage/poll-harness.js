@@ -132,9 +132,17 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
     if (!shaSeen[pk][o.head_sha] || t > shaSeen[pk][o.head_sha]) shaSeen[pk][o.head_sha] = t;
   };
   for (const v of db.verdicts) touch(v, v.created);
+  // head_recorded: the earliest verdict or plan row per head SHA.
+  const recorded = {};
+  const first = (o, t) => { const k = keyOf(o); if (t && (!recorded[k] || t < recorded[k])) recorded[k] = t; };
+  for (const v of db.verdicts) first(v, v.created);
+  for (const p of Object.values(db.publications)) first(p, p.planned_at);
   const pubs = {};
   for (const [k, p] of Object.entries(db.publications)) {
-    pubs[k] = { verdict: p.verdict, ruleset: p.ruleset, label: p.label, comment_id: p.comment_id, status_state: p.status_state, human_override: p.human_override, outcome: p.outcome };
+    pubs[k] = {
+      verdict: p.verdict, ruleset: p.ruleset, label: p.label, comment_id: p.comment_id, status_state: p.status_state, human_override: p.human_override, outcome: p.outcome,
+      automerge_state: p.automerge_state || null, automerge_description: p.automerge_description || null,
+    };
     if (p.planned_at) touch(p, p.planned_at);
   }
   const sha = configSha || 'sha';
@@ -145,7 +153,7 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
       run_id: run.id, ruleset, repo, list_etag: null, config_body: configText, config_sha: sha, patterns,
       rules_drift: rd,
       rules_drift_etag: rd && rd.config_sha === sha && typeof rd.drift === 'boolean' ? rd.etag || null : null,
-      seen: Array.from(seen), previous: {}, publications: pubs, sha_seen: shaSeen, current_verdicts: current,
+      seen: Array.from(seen), previous: {}, publications: pubs, sha_seen: shaSeen, head_recorded: recorded, current_verdicts: current,
       app_id: db.config['github-app-id'] || null, installation_id: db.config['github-app-installation-id'] || null,
     },
   };
@@ -333,6 +341,8 @@ async function runPoll(opts) {
           Object.assign(row, {
             verdict: row.planned.verdict, ruleset: row.planned.ruleset, label: row.planned.label,
             status_state: (row.planned.status && row.planned.status.state) || row.status_state, published_at: iso(db.clock),
+            automerge_state: (row.planned.automerge && row.planned.automerge.state) || row.automerge_state || null,
+            automerge_description: (row.planned.automerge && row.planned.automerge.description) || row.automerge_description || null,
           });
         }
       }

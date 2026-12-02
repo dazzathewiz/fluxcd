@@ -124,6 +124,13 @@ ALTER TABLE triage.publications DROP CONSTRAINT IF EXISTS publications_verdict_c
 ALTER TABLE triage.publications ADD CONSTRAINT publications_verdict_check
   CHECK (verdict IN ('blocked', 'deep-review', 'review', 'low-risk', 'human'));
 CREATE INDEX IF NOT EXISTS publications_run_idx ON triage.publications (run_id);
+-- The pr-triage/automerge-eligible status last read back as sent on this
+-- head SHA. A new one is posted only when either changes.
+ALTER TABLE triage.publications ADD COLUMN IF NOT EXISTS automerge_state text,
+  ADD COLUMN IF NOT EXISTS automerge_description text;
+ALTER TABLE triage.publications DROP CONSTRAINT IF EXISTS publications_automerge_state_check;
+ALTER TABLE triage.publications ADD CONSTRAINT publications_automerge_state_check
+  CHECK (automerge_state IN ('success', 'failure'));
 
 -- Written by the triage-heartbeat workflow.
 CREATE TABLE IF NOT EXISTS triage.heartbeat (
