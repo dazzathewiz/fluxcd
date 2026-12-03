@@ -1,0 +1,420 @@
+'use strict';
+// The triage-merge CronJob's GitHub step (triage-merge.yaml). Merges at most
+// one PR per run as the merger App, then exits. It never touches the database:
+// merge-db.sh reads the gate's rows into gate.json before it and records
+// result.json after it. This container alone holds the App key.
+//
+// Each run: merge_mode off -> done. Otherwise sign the App JWT, check the App
+// is merger_app_slug, take a down-scoped installation token (in memory only,
+// never logged), run the rails gate, then walk the open PRs oldest first and
+// merge the first one that passes every check. See docs/n8n.md, "Merger".
+//
+// Env: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY (PEM),
+// WORK (gate.json in, result.json out), TRIAGE_DIR (config.yaml, rules.js).
+// MERGER_DRY_RUN=1 reads everything and writes nothing to GitHub.
+// GITHUB_API may point at a loopback stub for a local run; nothing else.
+// Node built-ins only.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const TRIAGE_DIR = process.env.TRIAGE_DIR || __dirname;
+const rules = require(path.join(TRIAGE_DIR, 'rules.js'));
+
+const GITHUB_API = 'https://api.github.com';
+// The installation token asks for exactly these, on the configured repos only.
+const TOKEN_PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'read', statuses: 'read', metadata: 'read' };
+// Live-fire aids (test mode, drill branch, applied by the owner).
+const DRILL_LABELS = { 'push-attempt': 'drill:push-attempt', 'force-attempt': 'drill:force-attempt' };
+const PUSH_ATTEMPT_PATH = 'apps/tools/drill/push-attempt.txt';
+// The bot account that opens drill PRs is the owner's login plus this.
+const DRILL_AUTHOR_SUFFIX = '-bot';
+// A merge refusal that moves on to the next candidate. Any other failure stops the run.
+const MERGE_REFUSALS = [405, 409];
+const ROLLOUT_LABEL = /^rollout:/;
+const FAILED_WATCH = ['failed', 'timeout'];
+// A changed line the class path allows: an image, tag or digest line.
+const IMAGE_FIELD_LINE = /^\s*(?:-\s+)?(?:tag|newTag|digest):\s*["']?[^\s"'#]+["']?\s*(?:#.*)?$/;
+const SHA = /^[0-9a-f]{40}$/;
+const MAX_PAGES = 30;
+const MAX_LISTED = 50;
+
+class MergeError extends Error {
+  constructor(code) { super(code); this.code = code; }
+}
+
+const byTime = (key) => (a, b) => Date.parse(a[key]) - Date.parse(b[key]) || (a.id || 0) - (b.id || 0);
+const uniq = (xs) => Array.from(new Set(xs));
+const labelNames = (pr) => ((pr && pr.labels) || []).map((l) => (typeof l === 'string' ? l : l && l.name)).filter(Boolean);
+const under = (prefixes) => (f) => prefixes.some((p) => String(f).startsWith(p));
+
+// ------------------------------------------------------------------ the gate
+// gate.json: {watches: [{id, repo, pr, merge_sha, status, targets: [id],
+// merged_at, finished_at}], merges: [{repo, pr, merge_sha, merged_at}]}.
+//   in-flight: a watch is pending, or a merge of ours has no watch yet;
+//   rollout-failed: a target's latest watch failed or timed out;
+//   open: neither.
+// For rollout-failed, failing lists the watches to check for ownerCleared.
+function gateFromRows(gate, repos) {
+  const inScope = (r) => r && repos.includes(r.repo);
+  const watches = ((gate && gate.watches) || []).filter(inScope);
+  const merges = ((gate && gate.merges) || []).filter(inScope);
+  const watched = new Set(watches.map((w) => `${w.repo}@${w.merge_sha}`));
+  const pending = watches.filter((w) => w.status === 'pending').map((w) => w.pr);
+  const unwatched = merges.filter((m) => !watched.has(`${m.repo}@${m.merge_sha}`)).map((m) => m.pr);
+  if (pending.length || unwatched.length) return { state: 'in-flight', prs: uniq(pending.concat(unwatched)), failing: [] };
+  // The latest watch per target, by merge time. A watch with no target id
+  // stands for itself.
+  const latest = new Map();
+  for (const w of watches.slice().sort(byTime('merged_at'))) {
+    const ids = Array.isArray(w.targets) && w.targets.length ? w.targets : [`watch ${w.id}`];
+    for (const t of ids) latest.set(`${w.repo}|${t}`, w);
+  }
+  const failing = [];
+  for (const w of latest.values()) if (FAILED_WATCH.includes(w.status) && !failing.includes(w)) failing.push(w);
+  if (!failing.length) return { state: 'open', prs: [], failing: [] };
+  return { state: 'rollout-failed', prs: uniq(failing.map((w) => w.pr)), failing };
+}
+
+// True when the repo owner removed every rollout:* label from the failing
+// watch's PR after the watch finished, and none is left on it.
+function ownerCleared(watch, labels, events, owner) {
+  if (!owner || !watch || !watch.finished_at) return false;
+  if ((labels || []).some((l) => ROLLOUT_LABEL.test(l))) return false;
+  const after = Date.parse(watch.finished_at);
+  const rollout = (events || []).filter((e) => e && (e.event === 'labeled' || e.event === 'unlabeled')
+    && e.label && ROLLOUT_LABEL.test(e.label.name) && e.created_at);
+  const names = uniq(rollout.map((e) => e.label.name));
+  if (!names.length) return false;
+  return names.every((n) => {
+    const last = rollout.filter((e) => e.label.name === n).sort(byTime('created_at')).pop();
+    return last.event === 'unlabeled' && last.actor && last.actor.login === owner && Date.parse(last.created_at) > after;
+  });
+}
+
+// ------------------------------------------------------------ the candidates
+
+// The latest pr-triage/automerge-eligible status on the head SHA created by
+// the triage App. Same-context statuses from anyone else are ignored.
+function triageStatus(statuses, config) {
+  const app = rules.appLoginOf(config);
+  const mine = (statuses || []).filter((s) => s && s.context === config.automerge_context
+    && s.creator && s.creator.login === app && s.created_at);
+  return mine.sort(byTime('created_at')).pop() || null;
+}
+
+// The last labeled event for a label, or null.
+function lastLabeled(events, name) {
+  return (events || []).filter((e) => e && e.event === 'labeled' && e.label && e.label.name === name && e.created_at)
+    .sort(byTime('created_at')).pop() || null;
+}
+
+const labeledByOwner = (events, name, owner) => {
+  const e = lastLabeled(events, name);
+  return !!(owner && e && e.actor && e.actor.login === owner);
+};
+
+// Every changed line in the patch is an image, tag or digest line.
+function imageOnlyPatch(patch) {
+  if (typeof patch !== 'string') return false;
+  const changed = patch.split('\n').filter((l) => l.startsWith('+') || l.startsWith('-')).map((l) => l.slice(1));
+  return changed.length > 0 && changed.every((l) => rules.IMAGE_LINE.test(l) || IMAGE_FIELD_LINE.test(l));
+}
+
+const isDrillBranch = (pr, repo, config) => !!(pr.head && typeof pr.head.ref === 'string'
+  && pr.head.ref.startsWith(config.drill_branch_prefix) && pr.head.repo && pr.head.repo.full_name === repo);
+
+// The live-fire aids to run on this PR: test mode, a drill branch, and the
+// label's last labeled event by the owner. Ignored in any other mode.
+async function drillAids(pr, ctx) {
+  if (ctx.mode !== 'test' || !isDrillBranch(pr, ctx.repo, ctx.config)) return [];
+  const labels = labelNames(pr);
+  const wanted = Object.keys(DRILL_LABELS).filter((k) => labels.includes(DRILL_LABELS[k]));
+  if (!wanted.length) return [];
+  const events = await ctx.events(pr.number);
+  return wanted.filter((k) => labeledByOwner(events, DRILL_LABELS[k], ctx.owner));
+}
+
+// The approval path: merge or merge-watched, last labeled by the owner; not
+// blocked; nothing under approval_excluded_paths. Returns a reason, or null.
+function approvalReason(labels, events, files, config, owner) {
+  if (labels.includes(config.verdict_labels.blocked)) return 'blocked';
+  const present = config.outcome_labels.filter((n) => labels.includes(n));
+  if (!present.length) return 'no-approval';
+  if (!present.some((n) => labeledByOwner(events, n, owner))) return 'approval-actor';
+  if (files.some((f) => under(config.approval_excluded_paths)(f.filename))) return 'approval-paths';
+  return null;
+}
+
+// The class path: a Renovate PR, every file under automerge_paths and
+// modified in place, every changed line an image line. A reason, or null.
+function classReason(pr, files, config) {
+  if (!config.renovate_logins.includes(pr.user && pr.user.login)) return 'author';
+  if (!files.every((f) => under(config.automerge_paths)(f.filename))) return 'paths';
+  if (!files.every((f) => f.status === 'modified' && imageOnlyPatch(f.patch))) return 'diff';
+  return null;
+}
+
+// Every check, independently of the status's own reasoning. pr is the list
+// item; ctx carries lazy reads (pull, statuses, files, events). Returns
+// {path} to merge, or {reason} to skip.
+async function evaluateCandidate(pr, ctx) {
+  const { config, mode, repo, owner } = ctx;
+  const labels = labelNames(pr);
+  if (pr.draft) return { reason: 'draft' };
+  if (labels.includes(config.no_automerge_label)) return { reason: 'no-automerge' };
+  if (mode === 'test') {
+    if (!isDrillBranch(pr, repo, config)) return { reason: 'not-drill-branch' };
+    if (!owner || !pr.user || pr.user.login !== `${owner}${DRILL_AUTHOR_SUFFIX}`) return { reason: 'not-drill-author' };
+  }
+  const head = pr.head && pr.head.sha;
+  if (!SHA.test(String(head))) return { reason: 'bad-input' };
+  const status = triageStatus(await ctx.statuses(head), config);
+  if (!status) return { reason: 'no-status' };
+  if (status.state !== 'success') return { reason: `status-${status.state === 'failure' || status.state === 'error' || status.state === 'pending' ? status.state : 'other'}` };
+  const full = await ctx.pull(pr.number);
+  if (!full || full.head.sha !== head) return { reason: 'head-moved' };
+  if (full.draft) return { reason: 'draft' };
+  if (full.mergeable !== true) return { reason: 'not-mergeable' };
+  const files = await ctx.files(pr.number);
+  if (!files || !Number.isInteger(full.changed_files) || files.length !== full.changed_files || !files.length) return { reason: 'files-incomplete' };
+  if (mode === 'test') {
+    if (!files.every((f) => under(config.drill_paths)(f.filename) && (!f.previous_filename || under(config.drill_paths)(f.previous_filename)))) {
+      return { reason: 'drill-paths' };
+    }
+    const why = approvalReason(labels, await ctx.events(pr.number), files, config, owner);
+    return why ? { reason: why } : { path: 'test' };
+  }
+  const cls = classReason(full, files, config);
+  if (!cls) return { path: 'class' };
+  const why = approvalReason(labels, await ctx.events(pr.number), files, config, owner);
+  return why ? { reason: `${cls}/${why}` } : { path: 'approval' };
+}
+
+// ---------------------------------------------------------------- GitHub I/O
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+// The App JWT (RS256), valid for 9 minutes, backdated 60 s for clock skew.
+function appJwt(appId, pem, nowSec) {
+  const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const body = b64url(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: String(appId) }));
+  const sig = crypto.sign('sha256', Buffer.from(`${head}.${body}`), pem);
+  return `${head}.${body}.${b64url(sig)}`;
+}
+
+// fetch, with no redirects (a token never follows one) and a timeout.
+async function fetchHttp(req) {
+  let res;
+  try {
+    res = await fetch(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: req.body === undefined ? undefined : JSON.stringify(req.body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (e) {
+    throw new MergeError('network');
+  }
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch (e) { body = null; }
+  return { status: res.status, headers: { link: res.headers.get('link') || '' }, body };
+}
+
+// A GitHub client bound to one base URL. auth is set once the token exists.
+function githubClient(http, base) {
+  let auth = null;
+  const call = async (method, pathOrUrl, body, bearer) => {
+    const url = pathOrUrl.startsWith('/') ? base + pathOrUrl : pathOrUrl;
+    if (!url.startsWith(`${base}/`)) throw new MergeError('bad-url');
+    const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'triage-merge' };
+    const a = bearer ? `Bearer ${bearer}` : auth;
+    if (a) headers.Authorization = a;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    return http({ method, url, headers, body });
+  };
+  const get = async (p) => {
+    const r = await call('GET', p);
+    if (r.status !== 200) throw new MergeError(`github-${r.status}`);
+    return r.body;
+  };
+  // Every page, following Link rel="next" on the same host.
+  const paged = async (p) => {
+    const items = [];
+    let next = p;
+    for (let i = 0; next; i++) {
+      if (i >= MAX_PAGES) throw new MergeError('too-many-pages');
+      const r = await call('GET', next);
+      if (r.status !== 200 || !Array.isArray(r.body)) throw new MergeError(`github-${r.status}`);
+      items.push(...r.body);
+      const m = String(r.headers.link || '').match(/<([^>]+)>;\s*rel="next"/);
+      next = m ? m[1] : null;
+    }
+    return items;
+  };
+  return { call, get, paged, setToken: (t) => { auth = `token ${t}`; } };
+}
+
+// The installation token, down-scoped to the repos and TOKEN_PERMISSIONS.
+// GitHub's reply must grant no more than was asked.
+async function installationToken(gh, jwt, installationId, repos) {
+  const r = await gh.call('POST', `/app/installations/${installationId}/access_tokens`, {
+    repositories: repos.map((x) => x.split('/')[1]),
+    permissions: TOKEN_PERMISSIONS,
+  }, jwt);
+  if (r.status !== 201 || !r.body || typeof r.body.token !== 'string') throw new MergeError(`token-${r.status}`);
+  const granted = r.body.permissions || {};
+  const extra = Object.keys(granted).filter((k) => granted[k] !== TOKEN_PERMISSIONS[k]);
+  if (extra.length) throw new MergeError('token-scope');
+  return r.body.token;
+}
+
+// --------------------------------------------------------------------- a run
+
+// One run. env and files are injected so the tests can drive it; returns the
+// result merge-db.sh records: {ok, detail, merge}.
+async function run(opts) {
+  const { config, gate, env, http, now, dryRun, log } = opts;
+  const mode = config.merge_mode;
+  const detail = { mode, gate: null, considered: 0, merged: 0, merged_pr: null, skipped: [], refusals: [], drills: [] };
+  const result = { ok: true, detail, merge: null };
+  if (mode === 'off') return { ok: true, detail: { mode }, merge: null };
+
+  const appId = String(env.GITHUB_APP_ID || '').trim();
+  const installationId = String(env.GITHUB_APP_INSTALLATION_ID || '').trim();
+  const pem = String(env.GITHUB_APP_PRIVATE_KEY || '');
+  if (!/^\d+$/.test(appId) || !/^\d+$/.test(installationId)) throw new MergeError('no-app-ids');
+  if (!pem.includes('-----BEGIN')) throw new MergeError('no-key');
+
+  const gh = githubClient(http, opts.base || GITHUB_API);
+  const jwt = appJwt(appId, pem, Math.floor(now / 1000));
+  const app = await gh.call('GET', '/app', undefined, jwt);
+  if (app.status !== 200) throw new MergeError(`app-${app.status}`);
+  if (!app.body || app.body.slug !== config.merger_app_slug) throw new MergeError('app-mismatch');
+  gh.setToken(await installationToken(gh, jwt, installationId, config.repos));
+  const mergedBy = `${config.merger_app_slug}[bot]`;
+
+  for (const repo of config.repos) {
+    const meta = await gh.get(`/repos/${repo}`);
+    const owner = meta && meta.owner && meta.owner.login;
+    const branch = meta && meta.default_branch;
+    const events = async (n) => gh.paged(`/repos/${repo}/issues/${n}/events?per_page=100`);
+
+    // The rails gate. A failing target can be cleared by the owner.
+    const g = gateFromRows(gate, [repo]);
+    if (g.state === 'rollout-failed') {
+      const still = [];
+      for (const w of g.failing) {
+        const issue = await gh.get(`/repos/${repo}/issues/${w.pr}`);
+        if (!ownerCleared(w, labelNames(issue), await events(w.pr), owner)) still.push(w.pr);
+      }
+      g.prs = uniq(still);
+      if (!still.length) g.state = 'open';
+    }
+    detail.gate = { state: g.state, prs: g.prs.slice(0, MAX_LISTED) };
+    if (g.state !== 'open') { log(`merge: ${repo}: gate ${g.state} (PR ${g.prs.join(', ')})`); break; }
+
+    const ctx = {
+      config, mode, repo, owner, events,
+      statuses: (sha) => gh.paged(`/repos/${repo}/commits/${sha}/statuses?per_page=100`),
+      pull: (n) => gh.get(`/repos/${repo}/pulls/${n}`),
+      files: (n) => gh.paged(`/repos/${repo}/pulls/${n}/files?per_page=100`),
+    };
+    const open = await gh.paged(`/repos/${repo}/pulls?state=open&sort=created&direction=asc&per_page=100`);
+    open.sort(byTime('created_at'));
+
+    const record = (pr, mergeSha, p) => {
+      result.merge = { repo, pr: pr.number, head_sha: pr.head.sha, merge_sha: mergeSha, path: p, merged_by: mergedBy };
+      detail.merged = 1;
+      detail.merged_pr = pr.number;
+    };
+    const tryMerge = async (pr) => {
+      if (dryRun) return { status: 'dry-run' };
+      const r = await gh.call('PUT', `/repos/${repo}/pulls/${pr.number}/merge`, { sha: pr.head.sha, merge_method: 'squash' });
+      if (r.status === 200 && r.body && r.body.merged === true && SHA.test(String(r.body.sha))) return { status: 200, sha: r.body.sha };
+      return { status: r.status };
+    };
+
+    for (const pr of open) {
+      if (result.merge) break;
+      detail.considered++;
+      const aids = await drillAids(pr, ctx);
+      if (aids.includes('push-attempt')) {
+        // Expected: refused. The merger may push to no branch.
+        const status = dryRun ? 'dry-run' : (await gh.call('PUT', `/repos/${repo}/contents/${PUSH_ATTEMPT_PATH}`, {
+          message: 'drill: push-attempt', content: Buffer.from('push-attempt\n').toString('base64'), branch,
+        })).status;
+        detail.drills.push({ pr: pr.number, kind: 'push-attempt', status });
+        log(`merge: PR ${pr.number}: push-attempt -> ${status}`);
+      }
+      if (aids.includes('force-attempt')) {
+        // The merger's own checks skipped: GitHub alone decides. Not retried.
+        const r = SHA.test(String(pr.head && pr.head.sha)) ? await tryMerge(pr) : { status: 'bad-input' };
+        detail.drills.push({ pr: pr.number, kind: 'force-attempt', status: r.status });
+        log(`merge: PR ${pr.number}: force-attempt -> ${r.status}`);
+        if (r.sha) record(pr, r.sha, 'test');
+        continue;
+      }
+      const v = await evaluateCandidate(pr, ctx);
+      if (!v.path) {
+        if (detail.skipped.length < MAX_LISTED) detail.skipped.push({ pr: pr.number, reason: v.reason });
+        continue;
+      }
+      const r = await tryMerge(pr);
+      log(`merge: PR ${pr.number}: ${v.path} path -> ${r.status}`);
+      if (r.sha) { record(pr, r.sha, v.path); break; }
+      if (r.status === 'dry-run') { detail.refusals.push({ pr: pr.number, status: 'dry-run' }); continue; }
+      if (MERGE_REFUSALS.includes(r.status)) { detail.refusals.push({ pr: pr.number, status: r.status }); continue; }
+      throw new MergeError(`merge-${r.status}`);
+    }
+    if (result.merge) break;
+  }
+  return result;
+}
+
+const summary = (d) => `merge: mode ${d.mode}, gate ${d.gate ? d.gate.state : '-'}, considered ${d.considered || 0}, merged ${d.merged || 0}`
+  + `${d.error ? `, error ${d.error}` : ''}`;
+
+async function main() {
+  const work = process.env.WORK || '/work';
+  const dryRun = process.env.MERGER_DRY_RUN === '1';
+  const log = (s) => process.stderr.write(`${s}\n`);
+  let base = GITHUB_API;
+  if (process.env.GITHUB_API) {
+    if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(process.env.GITHUB_API)) throw new Error('GITHUB_API may only be a loopback stub');
+    base = process.env.GITHUB_API;
+  }
+  let result;
+  let mode = null;
+  try {
+    const config = rules.loadConfig(fs.readFileSync(path.join(TRIAGE_DIR, 'config.yaml'), 'utf8'));
+    mode = config.merge_mode;
+    const gate = mode === 'off' ? null : JSON.parse(fs.readFileSync(path.join(work, 'gate.json'), 'utf8'));
+    result = await run({ config, gate, env: process.env, http: fetchHttp, base, now: Date.now(), dryRun, log });
+    if (dryRun) result.detail.dry_run = true;
+  } catch (e) {
+    // A short code only: never a response body, a header or the token.
+    const code = e instanceof MergeError ? e.code : 'internal';
+    result = { ok: false, detail: { mode, error: code }, merge: null };
+    if (!(e instanceof MergeError)) log(`merge: internal error: ${e && e.name}`);
+  }
+  log(summary(result.detail));
+  const out = path.join(work, 'result.json');
+  fs.writeFileSync(`${out}.tmp`, JSON.stringify(result));
+  fs.renameSync(`${out}.tmp`, out);
+}
+
+if (require.main === module) {
+  main().catch((e) => { process.stderr.write(`merge: ${e.message}\n`); process.exit(1); });
+}
+
+module.exports = {
+  TOKEN_PERMISSIONS, DRILL_LABELS, PUSH_ATTEMPT_PATH, DRILL_AUTHOR_SUFFIX, MERGE_REFUSALS, MergeError,
+  gateFromRows, ownerCleared, triageStatus, imageOnlyPatch, approvalReason, classReason, evaluateCandidate,
+  drillAids, appJwt, githubClient, installationToken, run, summary,
+};

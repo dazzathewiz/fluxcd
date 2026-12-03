@@ -290,3 +290,40 @@ $$;
 -- last alert). Additive: a revert leaves both unused.
 ALTER TABLE triage.runs ADD COLUMN IF NOT EXISTS drift jsonb;
 ALTER TABLE triage.heartbeat ADD COLUMN IF NOT EXISTS detail jsonb;
+
+-- The triage-merge CronJob (merge.js): one row per PR it merged. merged_by
+-- is the merger App's login. path: class or approval (on mode), test (a
+-- drill PR). Additive: a revert leaves it unused.
+CREATE TABLE IF NOT EXISTS triage.merges (
+  id        bigserial PRIMARY KEY,
+  repo      text NOT NULL,
+  pr        integer NOT NULL,
+  head_sha  text NOT NULL,
+  merge_sha text NOT NULL,
+  path      text NOT NULL CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test')),
+  merged_at timestamptz NOT NULL DEFAULT now(),
+  merged_by text NOT NULL,
+  CONSTRAINT merges_repo_merge_sha_key UNIQUE (repo, merge_sha)
+);
+
+-- The merger's heartbeat: upserts the `merger` row of triage.heartbeat and
+-- nothing else. last_success moves only on an ok run. Runs as its owner, so
+-- the triage_merge role needs EXECUTE only (roles.sql) and can't write the
+-- table. A detail over 8 KiB, or not an object, is replaced.
+CREATE OR REPLACE FUNCTION triage.merger_beat(ok boolean, detail jsonb) RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage
+AS $$
+DECLARE
+  d jsonb := detail;
+BEGIN
+  IF d IS NULL OR jsonb_typeof(d) <> 'object' OR length(d::text) > 8192 THEN
+    d := jsonb_build_object('error', 'bad-detail');
+  END IF;
+  INSERT INTO triage.heartbeat AS h (name, last_success, checked, detail)
+  VALUES ('merger', CASE WHEN ok THEN now() END, now(), d)
+  ON CONFLICT (name) DO UPDATE
+    SET last_success = CASE WHEN ok THEN now() ELSE h.last_success END,
+        checked = now(),
+        detail = d;
+END
+$$;

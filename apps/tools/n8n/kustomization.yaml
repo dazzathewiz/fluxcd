@@ -13,6 +13,7 @@ resources:
   - ingress.yaml
   - networkpolicy.yaml
   - triage-render.yaml
+  - triage-merge.yaml
 # Hash-suffixed, so a change to any file rolls the n8n pod and re-runs the
 # initContainers. Workflow and rules code carry JS template literals, which
 # Flux postBuild substitution would blank: substitution is disabled on them.
@@ -46,6 +47,16 @@ configMapGenerator:
     namespace: tools
     files:
       - triage/render.sh
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled
+  # The merger's two scripts (triage-merge.yaml). It also mounts n8n-triage
+  # for config.yaml and rules.js.
+  - name: triage-merge-scripts
+    namespace: tools
+    files:
+      - triage/merge.js
+      - triage/merge-db.sh
     options:
       annotations:
         kustomize.toolkit.fluxcd.io/substitute: disabled

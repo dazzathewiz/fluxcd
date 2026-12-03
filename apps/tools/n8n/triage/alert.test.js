@@ -17,13 +17,13 @@ const wf = (f) => JSON.parse(read(`workflows/${f}`));
 const BEAT = wf('triage-heartbeat.json');
 const ALERT = wf('triage-alert.json');
 const next = (w, name) => (((w.connections[name] || {}).main || [])[0] || []).map((l) => l.node);
-const KEYS = ['checked', 'last_success', 'rules_drift', 'source', 'stale', 'watch_last_success'];
+const KEYS = ['checked', 'last_success', 'merger_last_success', 'merger_stale', 'rules_drift', 'source', 'stale', 'watch_last_success'];
 const DRIFT_KEYS = ['checked', 'drift', 'items', 'keys', 'sha', 'source'];
 const WATCH_KEYS = ['action', 'checked', 'fix_forward', 'pr', 'prs', 'source', 'status'];
 const WATCH = wf('triage-watch.json');
 
 // What Record last success returns: pg hands timestamptz back as Dates.
-const ROW = { name: 'triage-poll', last_success: new Date('2026-11-20T01:15:00.123Z'), watch_last_success: new Date('2026-11-20T01:25:00Z'), checked: new Date('2026-11-20T01:30:00Z'), stale: false, rules_drift: false };
+const ROW = { name: 'triage-poll', last_success: new Date('2026-11-20T01:15:00.123Z'), watch_last_success: new Date('2026-11-20T01:25:00Z'), checked: new Date('2026-11-20T01:30:00Z'), stale: false, rules_drift: false, merger_last_success: new Date('2026-11-20T01:28:00Z'), merger_stale: false };
 
 function payload(row) {
   return h.code(h.nodeOf(BEAT, 'Ping payload'), {}, [{ json: JSON.parse(JSON.stringify(row)) }], 0)[0].json;
@@ -36,10 +36,16 @@ function expr(value, $json, out) {
   return vm.runInNewContext(`(${body})`, { $json, $ });
 }
 
-test('payload: exactly source, last_success, watch_last_success, stale, rules_drift and checked, in ISO-8601 UTC', () => {
+test('payload: exactly source, last_success, watch_last_success, stale, rules_drift, merger_last_success, merger_stale and checked, in ISO-8601 UTC', () => {
   const p = payload(ROW);
   assert.deepEqual(Object.keys(p).sort(), KEYS);
-  assert.deepEqual(p, { source: 'pr-triage', last_success: '2026-11-20T01:15:00.123Z', watch_last_success: '2026-11-20T01:25:00.000Z', stale: false, rules_drift: false, checked: '2026-11-20T01:30:00.000Z' });
+  assert.deepEqual(p, { source: 'pr-triage', last_success: '2026-11-20T01:15:00.123Z', watch_last_success: '2026-11-20T01:25:00.000Z', stale: false, rules_drift: false, merger_last_success: '2026-11-20T01:28:00.000Z', merger_stale: false, checked: '2026-11-20T01:30:00.000Z' });
+  // The merger: its last ok run, and stale only when the SQL says so.
+  const noMerger = payload(Object.assign({}, ROW, { merger_last_success: null, merger_stale: true }));
+  assert.equal(noMerger.merger_last_success, null);
+  assert.equal(noMerger.merger_stale, true);
+  assert.equal(noMerger.stale, false, 'the merger is not part of stale');
+  assert.equal(payload(Object.assign({}, ROW, { merger_stale: 'yes' })).merger_stale, false);
   // rules_drift: true, false, or null (no check yet, or the last read failed).
   assert.equal(payload(Object.assign({}, ROW, { rules_drift: true })).rules_drift, true);
   assert.equal(payload(Object.assign({}, ROW, { rules_drift: null })).rules_drift, null);
@@ -51,7 +57,7 @@ test('payload: exactly source, last_success, watch_last_success, stale, rules_dr
   assert.match(none.checked, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
 });
 
-test('payload: the body TriageAlertV01 sends is the same six keys, with no URL', () => {
+test('payload: the body TriageAlertV01 sends is the same eight keys, with no URL', () => {
   const post = h.nodeOf(ALERT, 'POST');
   const url = 'http://ha.example.test:8123/api/webhook/secret-id';
   const trigger = Object.assign(payload(ROW), { extra: 'dropped', url });

@@ -51,6 +51,11 @@ into Secret `n8n-secrets`:
 | `ha-heartbeat-url` | `HA_HEARTBEAT_URL` | Seeded into `triage.alert_target`; see [Dead-man](#dead-man) |
 | `triage-render-db-password` | `TRIAGE_RENDER_DB_PASSWORD` (also the only key of `triage-render-secrets`) | The `triage_render` role's password, set by the `triage-schema` initContainer; the [R11](#r11-rendered-chart-diff) job's login |
 
+`n8n-secrets` also takes one field from another item, `triage-merger`:
+`db-password` becomes `TRIAGE_MERGE_DB_PASSWORD`, the `triage_merge` role's
+password. That item's App key never reaches `n8n-secrets`; see
+[Merger](#merger).
+
 All nine fields must exist before the ExternalSecret syncs: a missing one stops
 the whole Secret updating. The private key is the App's PEM, base64-encoded onto
 one line, because 1Password password fields flatten line breaks. The template
@@ -102,9 +107,10 @@ servers don't run with `--disable-network-policy`.
   - Anything outside `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`
 - **n8n-db:** ingress on 5432 from `n8n`, from the nightly dump (`app:
   db-backup`, see [db-backup.md](db-backup.md)) and from the R11 render job
-  (`app: triage-render`). Egress is DNS only.
-- **triage-render:** no ingress. Egress to CoreDNS, `n8n-db:5432`, and TCP 443
-  outside the three private ranges.
+  (`app: triage-render`) and the merger (`app: triage-merge`). Egress is DNS
+  only.
+- **triage-render** and **triage-merge:** no ingress. Egress to CoreDNS,
+  `n8n-db:5432`, and TCP 443 outside the three private ranges.
 
 So n8n can reach the internet, the k3s API and that one port, and it can't reach
 anything else on the LAN or in the cluster.
@@ -340,7 +346,7 @@ of the poll and the watcher to `triage.heartbeat`, and pings Home Assistant; see
 Every heartbeat run POSTs one JSON object to a Home Assistant webhook:
 
 ```json
-{"source": "pr-triage", "last_success": "<ISO-8601 UTC or null>", "watch_last_success": "<ISO-8601 UTC or null>", "stale": false, "rules_drift": false, "checked": "<ISO-8601 UTC>"}
+{"source": "pr-triage", "last_success": "<ISO-8601 UTC or null>", "watch_last_success": "<ISO-8601 UTC or null>", "stale": false, "rules_drift": false, "merger_last_success": "<ISO-8601 UTC or null>", "merger_stale": false, "checked": "<ISO-8601 UTC>"}
 ```
 
 `stale` is true when no poll run has succeeded in 2 hours, or no watcher run in
@@ -350,7 +356,10 @@ things: a ping that says `stale`, and no ping at all for longer than a couple of
 intervals, which means n8n itself is down. The receiver, the watchdog and the phone
 notification live in Home Assistant, outside this repo. `rules_drift` is the
 last [rules drift](#rules-drift) result (true, false, or null for no result),
-for visibility only: nothing alerts on it here.
+for visibility only: nothing alerts on it here. `merger_last_success` is the
+[merger](#merger)'s last ok run, and `merger_stale` is true when it has none in
+30 minutes (the clock starts when the pod loaded the config). `merger_stale` is
+not part of `stale`; the Home Assistant side doesn't act on either yet.
 
 - **The URL is a secret.** The webhook ID is in it. It comes from the 1Password
   field `ha-heartbeat-url`, and the `triage-schema` initContainer seeds it into
@@ -358,7 +367,7 @@ for visibility only: nothing alerts on it here.
   empty). No credential type can carry a request URL, so a credential overwrite
   doesn't fit.
 - **Only `PR triage: alert (unsaved)` (`TriageAlertV01`) reads it.** The heartbeat
-  calls it once per run with the six keys above, the watcher once per failed
+  calls it once per run with the eight keys above, the watcher once per failed
   watch or shared-failure group (see [R10](#r10-post-merge-watch)), and the
   poll once per [rules drift](#rules-drift) change. It reads the URL, POSTs with a 10 s
   timeout and one retry on a network error, and returns only the HTTP status. It
@@ -608,8 +617,9 @@ labels when it triages the new commit.
 It's posted only when its state or description changes for that SHA. The last
 one read back as sent is in `triage.publications.automerge_state` and
 `automerge_description`. The readback checks state, description and that the
-App is the status's creator, as it does for `pr-triage/verdict`. Nothing merges
-on it yet, and no ruleset requires it.
+App is the status's creator, as it does for `pr-triage/verdict`. The
+`require-triage` ruleset requires it on the default branch, pinned to the triage
+App, and the [merger](#merger) merges on it.
 
 #### Re-triage and the commit binding
 
@@ -1050,6 +1060,124 @@ It is checked in three places:
 **Rollback** is `git revert`: `runs.drift` and `heartbeat.detail` (and the
 `rules-drift` row) stay behind, unused.
 
+## Merger
+
+The `triage-merge` CronJob (`triage-merge.yaml`, `triage/merge.js`,
+`triage/merge-db.sh`) merges PRs as a second GitHub App, `merger_app_slug` in
+`config.yaml`. It runs every 5 minutes, `concurrencyPolicy: Forbid`, and merges
+**at most one PR per run**, squashed, on the head SHA it checked.
+
+**Its key never reaches n8n.** n8n credential overwrites apply per credential
+type, so any workflow could use a key n8n held. The merger's App ID,
+installation ID, key and database password are in the 1Password item
+`triage-merger`, synced into `triage-merge-secrets` (the key base64 on one line,
+decoded by the template). `n8n-secrets` takes only that item's `db-password`, so
+the `triage-schema` initContainer can set the role's password. A test pins that.
+
+**One pod, three containers**, so only one of them holds the key:
+
+1. `read` (`postgres`, as `triage_merge`): writes every watch (its targets as
+   ids) and the last week's merges to `gate.json` on a shared `emptyDir`.
+2. `merge` (`node`, built-ins only, no database login): does the GitHub work
+   below and writes `result.json`. It catches its own errors, so a failed run
+   still leaves a not-ok result. It logs PR numbers and reason codes, never a
+   token or a response body.
+3. `record` (`postgres`, as `triage_merge`): inserts the merge into
+   `triage.merges`, if there is one, and beats through
+   `triage.merger_beat(ok, detail)`. No result, or a failed insert, beats not-ok.
+
+`MERGER_DRY_RUN=1` on `merge` reads everything and writes nothing to GitHub.
+
+### Modes
+
+`merge_mode` in `config.yaml`, quoted:
+
+- **`off`**: beats ok with `{mode: off}` and stops. No token is requested.
+- **`test`**: merges only the bot's drill PRs. The head branch starts with
+  `drill_branch_prefix` in this repo (not a fork), the author is the repo's bot
+  account (the owner's login plus `-bot`), and every changed file, old path
+  included, is under `drill_paths`. The approval path below must hold as well.
+- **`on`**: merges PRs that pass the class or approval path.
+
+### Each run
+
+1. **Token.** The App JWT (RS256, 9 minutes) is signed in the container. `GET
+   /app` must return `merger_app_slug`. The installation token is down-scoped to
+   the configured repos and `contents: write`, `pull_requests: write`,
+   `issues: read`, `statuses: read`, `metadata: read`. A reply granting
+   anything more stops the run. The token lives in memory only.
+2. **Rails gate**, from the watches ([R10](#r10-post-merge-watch)):
+   - A watch still `pending`, or a merge in `triage.merges` with no watch yet,
+     stops the run as `in-flight`. So each merge is watched before the next.
+   - For each target, the watch of its latest merge decides. `failed` or
+     `timeout` stops the run as `rollout-failed`, until a later merge's watch on
+     that target is `ok`, or the repo owner removes every `rollout:*` label from
+     the failing PR after the failure. Each label's last event must be the
+     owner's `unlabeled`, and none may be left on it. The owner is read from the
+     repo API on each run. A removal by anyone else changes nothing.
+3. **Candidates:** open PRs, oldest first. The latest
+   `pr-triage/automerge-eligible` status on the head SHA **created by the triage
+   App** must be `success`. A same-context status from anyone else is ignored.
+   Then every check is made again, independently of the status:
+   - not a draft, and `mergeable` is `true` on a fresh read;
+   - no `no-automerge` label;
+   - every changed file listed;
+   - **class** (`on`): a `renovate_logins` author, every file under
+     `automerge_paths` and modified in place, and every changed line in each
+     patch an `image:`, `tag:`, `newTag:` or `digest:` line;
+   - **approval** (`on`, or `test` with the drill filter): `merge` or
+     `merge-watched` is on the PR and its last `labeled` event is by the owner,
+     no `triage:blocked`, and no file under `approval_excluded_paths`.
+4. **Merge** the first one that passes: `PUT /pulls/{n}/merge` with the head SHA
+   and `squash`. A 405 or 409 is recorded and the run moves to the next
+   candidate. Any other failure stops the run, not ok.
+5. **Beat:** `{mode, gate, considered, merged, merged_pr, skipped, refusals,
+   drills}`. PR numbers and reason codes only.
+
+### `triage_merge` role and tables
+
+| Object | Privileges |
+| --- | --- |
+| `triage.watches` | `SELECT` |
+| `triage.merges` | `SELECT`, `INSERT` |
+| `triage.merges_id_seq` | `USAGE` |
+| function `triage.merger_beat(boolean, jsonb)` | `EXECUTE` |
+
+Nothing else, and no `UPDATE` or `DELETE` anywhere. `merger_beat` is a `SECURITY
+DEFINER` function with a pinned `search_path`. It upserts only the `merger` row
+of `triage.heartbeat`, and moves `last_success` only on an ok run. `PUBLIC`
+can't execute it. `triage.merges` has one row per merge: repo, PR, head SHA,
+merge SHA, path (`class`, `approval` or `test`), when, and `merged_by`, the
+merger App's login.
+
+### Kill switches
+
+- **Suspend the merger App's installation** in GitHub. The next run gets no
+  token, beats not-ok, and `merger_stale` follows after 30 minutes. This is the
+  fast off, and needs no deploy.
+- **`merge_mode: "off"`** in `config.yaml`, through a PR.
+- **`no-automerge`** on a PR keeps that one PR out.
+
+### Live-fire aids
+
+In `test` mode only, on a drill branch only, and only when the repo owner applied
+the label (its last `labeled` event):
+
+- **`drill:force-attempt`**: calls the merge API **skipping the merger's own
+  checks**, to prove GitHub refuses on its own. The response code is recorded in
+  the beat's `drills`, and not retried within the run. A merge GitHub accepts is
+  recorded as a real one.
+- **`drill:push-attempt`**: `PUT /contents/apps/tools/drill/push-attempt.txt` on
+  the default branch with the merger's token. Expected: refused, since the App
+  bypasses branch protection for pull requests only.
+
+Both run every 5 minutes while the label is on; remove it after reading the
+result. Both are ignored in `on` mode. The labels themselves are created by
+hand.
+
+**Rollback** is `git revert`: the CronJob, its NetworkPolicy and ExternalSecret
+prune. `triage.merges`, `merger_beat()` and the role stay behind, unused.
+
 ## Upgrades
 
 - The n8n image is pinned to an exact version, and Renovate bumps it after a 7-day
@@ -1081,3 +1209,9 @@ It is checked in three places:
   working record. A lost cursor restarts the watch an hour back.
 - `triage.render_requests` and `triage.renders`: R11's working record. A lost
   request is queued again the next time the PR is triaged.
+- `triage.merges`: what the merger merged. Not rebuilt by any run; the volume
+  backups hold it. The merges themselves are in the repo's history.
+- The merger App, its installation, the `require-triage` and `protect-main`
+  rulesets (the App is `protect-main`'s bypass actor for pull requests only),
+  and the `drill:*` labels: set by hand in GitHub. The App's identifiers and key
+  are in the 1Password item `triage-merger`.

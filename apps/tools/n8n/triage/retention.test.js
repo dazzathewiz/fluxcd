@@ -14,7 +14,7 @@ const read = (p) => fs.readFileSync(path.join(N8N, p), 'utf8');
 const wf = (f) => JSON.parse(read(`workflows/${f}`));
 const BEAT = wf('triage-heartbeat.json');
 const SCHEMA = read('triage/schema.sql');
-const PRUNE = SCHEMA.slice(SCHEMA.indexOf('CREATE OR REPLACE FUNCTION triage.prune_runs()'));
+const PRUNE = SCHEMA.slice(SCHEMA.indexOf('CREATE OR REPLACE FUNCTION triage.prune_runs()')).split(/\n\$\$;\n/)[0];
 const statements = (sql) => sql.split('\n').filter((l) => !/^\s*--/.test(l)).join('\n');
 
 test('n8n prunes execution history after 7 days, at most 2000 kept', () => {

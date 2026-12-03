@@ -6,9 +6,12 @@
 -- TRIAGE_DB_PASSWORD comes from the Secret as env (derived in the
 -- ExternalSecret from db-password). TRIAGE_RENDER_DB_PASSWORD is the
 -- triage-render CronJob's login (1Password field triage-render-db-password).
+-- TRIAGE_MERGE_DB_PASSWORD is the triage-merge CronJob's login (1Password
+-- item triage-merger, field db-password).
 
 \getenv triage_password TRIAGE_DB_PASSWORD
 \getenv render_password TRIAGE_RENDER_DB_PASSWORD
+\getenv merge_password TRIAGE_MERGE_DB_PASSWORD
 
 SELECT coalesce(length(:'triage_password'), 0) >= 32 AS password_ok \gset
 \if :password_ok
@@ -22,8 +25,15 @@ SELECT coalesce(length(:'render_password'), 0) >= 32 AS render_password_ok \gset
   DO $$ BEGIN RAISE EXCEPTION 'TRIAGE_RENDER_DB_PASSWORD is missing or too short'; END $$;
 \endif
 
+SELECT coalesce(length(:'merge_password'), 0) >= 32 AS merge_password_ok \gset
+\if :merge_password_ok
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'TRIAGE_MERGE_DB_PASSWORD is missing or too short'; END $$;
+\endif
+
 SELECT 'CREATE ROLE triage' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'triage') \gexec
 SELECT 'CREATE ROLE triage_render' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'triage_render') \gexec
+SELECT 'CREATE ROLE triage_merge' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'triage_merge') \gexec
 
 BEGIN;
 
@@ -77,7 +87,26 @@ GRANT USAGE ON SCHEMA triage TO triage_render;
 GRANT SELECT, UPDATE ON triage.render_requests TO triage_render;
 GRANT INSERT ON triage.renders TO triage_render;
 
+-- The triage-merge CronJob: reads the watches for its gate, reads and inserts
+-- its own merges, and beats through merger_beat(). Nothing else; no UPDATE
+-- or DELETE anywhere.
+ALTER ROLE triage_merge WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+  NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'merge_password';
+
+REVOKE ALL ON ALL TABLES IN SCHEMA triage FROM triage_merge;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA triage FROM triage_merge;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA triage FROM triage_merge;
+REVOKE ALL ON SCHEMA triage FROM triage_merge;
+REVOKE ALL ON FUNCTION triage.merger_beat(boolean, jsonb) FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA triage TO triage_merge;
+GRANT SELECT ON triage.watches TO triage_merge;
+GRANT SELECT, INSERT ON triage.merges TO triage_merge;
+GRANT USAGE ON SEQUENCE triage.merges_id_seq TO triage_merge;
+GRANT EXECUTE ON FUNCTION triage.merger_beat(boolean, jsonb) TO triage_merge;
+
 COMMIT;
 
+SELECT 'triage_merge role ready' AS status;
 SELECT 'triage_render role ready' AS status;
 SELECT 'triage role ready' AS status;

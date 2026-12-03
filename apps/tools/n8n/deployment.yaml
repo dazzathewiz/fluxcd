@@ -28,8 +28,8 @@ spec:
         runAsNonRoot: true
       initContainers:
       # Applies triage/schema.sql, reloads config.yaml, reseeds the redaction
-      # patterns and the heartbeat URL, and resets the least-privilege `triage`
-      # and `triage_render` roles. Idempotent.
+      # patterns and the heartbeat URL, and resets the least-privilege `triage`,
+      # `triage_render` and `triage_merge` roles. Idempotent.
       - name: triage-schema
         image: postgres:17.12-alpine
         command: ["/bin/sh", "-c"]
@@ -65,6 +65,11 @@ spec:
             secretKeyRef:
               name: n8n-secrets
               key: TRIAGE_RENDER_DB_PASSWORD
+        - name: TRIAGE_MERGE_DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: n8n-secrets
+              key: TRIAGE_MERGE_DB_PASSWORD
         # Identifiers, loaded into triage.config by seed.sql.
         - name: GITHUB_APP_ID
           valueFrom:
