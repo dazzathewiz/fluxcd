@@ -5,4 +5,4 @@ metadata:
   name: merger-live-fire
   namespace: tools
 data:
-  run: "1"
+  run: "2"
