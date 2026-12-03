@@ -930,3 +930,112 @@ test('rules drift live: one alert per drifting blob, none on a 304, one recovery
   const m = rules.planRulesDrift(null, read(S1, many, '"e"'), CONFIG, 'c1', now);
   assert.deepEqual([m.alert.items, m.alert.keys.length], [7, 5]);
 });
+
+// ------------------------------------------------- pr-triage/automerge-eligible
+
+const AM_OWNER = 'repo-owner';
+const AM_APP = 'dtw-pr-triage[bot]';
+const AM_RS = 'r111111111111.c111111111111';
+const AM_SHA = 'a'.repeat(40);
+// When n8n first recorded the head SHA, and later times.
+const T0 = '2026-11-20T00:00:00Z';
+const after = (min) => new Date(Date.parse(T0) + min * 60000).toISOString();
+const hunk = (name, oldLine, newLine) => `@@ -20,7 +20,7 @@ spec:\n     spec:\n       containers:\n       - name: ${name}\n-${oldLine}\n+${newLine}\n         env:\n`;
+// grafana-style: a container image tag under apps/.
+const GRAFANA = { filename: 'apps/monitoring/grafana/app/deployment.yaml', patch: hunk('grafana', '        image: grafana/grafana:13.3.1', '        image: grafana/grafana:13.3.2') };
+// tautulli-style: a digest-only image under apps/.
+const TAUTULLI = { filename: 'apps/media/tautulli/deployment.yaml', patch: hunk('tautulli', `        image: linuxserver/tautulli@sha256:${'5'.repeat(64)}`, `        image: linuxserver/tautulli@sha256:${'f'.repeat(64)}`) };
+const chartHunk = (chart, from, to) => `@@ -9,7 +9,7 @@ spec:\n   chart:\n     spec:\n       chart: ${chart}\n-      version: ${from}\n+      version: ${to}\n       sourceRef:\n`;
+// A chart patch under apps/, and the tailscale-operator chart under infrastructure/.
+const APPS_CHART = { filename: 'apps/infrastructure/portainer/app/helmrelease.yaml', patch: chartHunk('portainer', '2.33.1', '2.33.2') };
+const TAILSCALE = { filename: 'infrastructure/tailscale/helmrelease.yaml', patch: chartHunk('tailscale-operator', '1.90.1', '1.90.2') };
+
+function amPr(files, o) {
+  const opts = o || {};
+  const facts = rules.automergeFacts({ user: { login: opts.author || 'renovate[bot]' }, body: '', changed_files: opts.changed_files === undefined ? files.length : opts.changed_files }, files, CONFIG);
+  return {
+    pr: Object.assign(facts, { head_sha: AM_SHA, labels: opts.labels || ['triage:low-risk'], since: null, head_recorded_at: T0, now: after(60) }),
+    triage: Object.assign({
+      verdict: 'low-risk', ruleset: AM_RS, current_ruleset: AM_RS,
+      published_verdict: 'low-risk', published_label: 'triage:low-risk', changes: facts.changes,
+    }, opts.triage || {}),
+  };
+}
+const labeled = (name, actor, at, id) => ({ id: id || 1, event: 'labeled', label: { name }, actor: { login: actor }, created_at: at });
+const am = (files, o, events) => {
+  const x = amPr(files, o);
+  return rules.automergeStatus(x.pr, x.triage, events || [labeled('triage:low-risk', AM_APP, after(1))], CONFIG, AM_OWNER);
+};
+const reason = (r) => r && `${r.state}:${r.reason}`;
+
+test('automerge class path: a low-risk container image update under apps/ is eligible', () => {
+  const g = am([GRAFANA]);
+  assert.deepEqual([g.state, g.path, g.description], ['success', 'class', rules.AUTOMERGE_DESCRIPTIONS.class]);
+  assert.equal(reason(am([TAUTULLI])), 'success:class', 'a digest-only update');
+  assert.deepEqual(rules.automergeFacts({ user: { login: 'renovate[bot]' }, body: '', changed_files: 1 }, [TAUTULLI], CONFIG).changes, [{ kind: 'image', update: 'digest' }]);
+});
+
+test('automerge class path: each condition fails on its own', () => {
+  assert.equal(reason(am([APPS_CHART])), 'failure:kind', 'a low-risk chart patch under apps/');
+  assert.equal(reason(am([TAILSCALE])), 'failure:paths', 'tailscale-operator low-risk in infrastructure/');
+  assert.equal(reason(am([GRAFANA], { triage: { verdict: 'review' } })), 'failure:verdict');
+  assert.equal(reason(am([GRAFANA], { triage: { ruleset: 'rold.cold' } })), 'failure:ruleset');
+  assert.equal(reason(am([GRAFANA], { triage: { published_verdict: null, published_label: null } })), 'failure:not-published', 'not yet published on this SHA');
+  assert.equal(reason(am([GRAFANA], { labels: [] })), 'failure:not-published', 'label gone');
+  // A person applies triage:low-risk: an override, so not the App's verdict.
+  assert.equal(reason(am([GRAFANA], {}, [labeled('triage:low-risk', 'a-person', after(1))])), 'failure:override');
+  assert.equal(reason(am([GRAFANA], { author: 'a-person' })), 'failure:author');
+  assert.equal(reason(am([GRAFANA], { changed_files: 2 })), 'failure:files-incomplete');
+  const major = { filename: GRAFANA.filename, patch: hunk('grafana', '        image: grafana/grafana:13.3.1', '        image: grafana/grafana:14.0.0') };
+  assert.equal(reason(am([major])), 'failure:update');
+  assert.equal(reason(am([GRAFANA], { labels: ['triage:low-risk', 'no-automerge'] })), 'failure:no-automerge');
+  assert.equal(rules.automergeStatus(amPr([GRAFANA]).pr, null, [], CONFIG, AM_OWNER), null, 'untriaged: post nothing');
+});
+
+test('automerge approval path: an owner merge label after the head SHA was recorded', () => {
+  const review = { triage: { verdict: 'review', published_verdict: 'review', published_label: 'triage:review' } };
+  const ok = am([APPS_CHART], Object.assign({ labels: ['triage:review', 'merge'] }, review), [labeled('merge', AM_OWNER, after(5))]);
+  assert.deepEqual([ok.state, ok.path, ok.description], ['success', 'approval', rules.AUTOMERGE_DESCRIPTIONS.approval]);
+  const watched = am([GRAFANA], Object.assign({ labels: ['triage:review', 'merge-watched'] }, review), [labeled('merge-watched', AM_OWNER, after(5))]);
+  assert.equal(reason(watched), 'success:approval');
+  // Before the head SHA was recorded: the approval was for an earlier commit.
+  assert.equal(reason(am([APPS_CHART], Object.assign({ labels: ['merge'] }, review), [labeled('merge', AM_OWNER, after(-5))])), 'failure:approval-early');
+  // A force push after the approval moves the floor.
+  const pushed = [labeled('merge', AM_OWNER, after(5)), { id: 2, event: 'head_ref_force_pushed', actor: { login: 'renovate[bot]' }, created_at: after(10) }];
+  assert.equal(reason(am([APPS_CHART], Object.assign({ labels: ['merge'] }, review), pushed)), 'failure:approval-early');
+  // A non-owner, the bot account included.
+  assert.equal(reason(am([APPS_CHART], Object.assign({ labels: ['merge'] }, review), [labeled('merge', 'a-bot-account', after(5))])), 'failure:approval-actor');
+  // The last labeled event decides: an owner label later re-applied by someone else is not an approval.
+  assert.equal(reason(am([APPS_CHART], Object.assign({ labels: ['merge'] }, review), [labeled('merge', AM_OWNER, after(5), 1), labeled('merge', 'a-person', after(6), 2)])), 'failure:approval-actor');
+  assert.equal(reason(am([TAILSCALE], Object.assign({ labels: ['merge'] }, review), [labeled('merge', AM_OWNER, after(5))])), 'failure:approval-paths', 'an infrastructure/ file');
+  assert.equal(reason(am([APPS_CHART], { labels: ['merge'], triage: { verdict: 'blocked' } }, [labeled('merge', AM_OWNER, after(5))])), 'failure:blocked');
+  assert.equal(reason(am([APPS_CHART], Object.assign({ labels: ['merge', 'no-automerge'] }, review), [labeled('merge', AM_OWNER, after(5))])), 'failure:no-automerge');
+  // No owner known: no approval.
+  const x = amPr([APPS_CHART], Object.assign({ labels: ['merge'] }, review));
+  assert.equal(reason(rules.automergeStatus(x.pr, x.triage, [labeled('merge', AM_OWNER, after(5))], CONFIG, null)), 'failure:approval-actor');
+  // Not yet recorded (first triage this run): the floor is now.
+  const y = amPr([APPS_CHART], Object.assign({ labels: ['merge'] }, review));
+  y.pr.head_recorded_at = null;
+  assert.equal(reason(rules.automergeStatus(y.pr, y.triage, [labeled('merge', AM_OWNER, after(5))], CONFIG, AM_OWNER)), 'failure:approval-early');
+});
+
+test('automerge descriptions are fixed, short and name nothing', () => {
+  for (const d of Object.values(rules.AUTOMERGE_DESCRIPTIONS)) {
+    assert.ok(d.length <= 140, d);
+    assert.match(d, /^(?:eligible|not eligible): [A-Za-z0-9 ,/-]+$/, d);
+  }
+});
+
+test('config: automerge keys are validated, and no-automerge is never an App label', () => {
+  assert.equal(CONFIG.automerge_context, 'pr-triage/automerge-eligible');
+  assert.deepEqual(CONFIG.automerge_paths, ['apps/']);
+  assert.deepEqual(CONFIG.approval_excluded_paths, ['infrastructure/', 'clusters/', 'cluster-config/', 'global/', 'orchestration/']);
+  assert.ok(!rules.managedLabels(CONFIG).includes(CONFIG.no_automerge_label));
+  const bad = (from, to) => assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace(from, to)), /config:/);
+  bad('automerge_context: "pr-triage/automerge-eligible"', 'automerge_context: "pr-triage/verdict"');
+  bad('automerge_context: "pr-triage/automerge-eligible"', 'automerge_context: "Bad Context"');
+  bad('automerge_paths: [apps/]', 'automerge_paths: [apps]');
+  bad('automerge_paths: [apps/]', 'automerge_paths: []');
+  bad('no_automerge_label: "no-automerge"', 'no_automerge_label: "merge"');
+  bad('no_automerge_label: "no-automerge"', 'no_automerge_label: "triage:low-risk"');
+});

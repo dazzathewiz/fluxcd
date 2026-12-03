@@ -573,7 +573,8 @@ write response, and the database doesn't store it.
 
 A triage or outcome label added or removed by anyone but the App, as the PR's
 label events show, is an override **for that head SHA**. From then on n8n doesn't
-add, remove or change triage labels on that SHA, and sets no status. A ruleset
+add, remove or change triage labels on that SHA, and sets no `pr-triage/verdict`
+status (it still sets `pr-triage/automerge-eligible`). A ruleset
 change only edits the comment. `triage.publications.human_override` is set, with
 the actor and label as evidence. The actor stays in the database, never in the
 comment. A new head SHA ends the override.
@@ -581,6 +582,34 @@ comment. A new head SHA ends the override.
 Events belong to a head SHA from the later of the last time the poll saw another
 head SHA of the PR and the latest force push. Earlier events belong to an earlier
 commit.
+
+#### `pr-triage/automerge-eligible`
+
+A second commit status the App sets on each head SHA, from the run after that
+SHA's verdict is first published. Nothing is posted while a head SHA is
+untriaged. It's `success` on one of two paths and `failure` otherwise, with the
+first reason that failed as a fixed description:
+
+- **Class:** the App published `low-risk` on this SHA under the current ruleset,
+  with no human override. Every change is a container image update (digest,
+  patch or minor; not a Helm chart), every changed file is under
+  `automerge_paths`, and the author is in `renovate_logins`.
+- **Approval:** `merge` or `merge-watched` is on the PR, and its last `labeled`
+  event is by the repository owner (read from the repo API on each run, never
+  from config). That event must be later than the time n8n first recorded the
+  head SHA, and later than any force push. The verdict isn't `blocked`, and no
+  changed file is under `approval_excluded_paths`.
+
+`no-automerge` (`no_automerge_label`) on a PR makes it `failure` on both paths.
+It's a person's label: the App never adds or removes it, and it isn't an
+override. A new head SHA clears the approval, because the App removes the outcome
+labels when it triages the new commit.
+
+It's posted only when its state or description changes for that SHA. The last
+one read back as sent is in `triage.publications.automerge_state` and
+`automerge_description`. The readback checks state, description and that the
+App is the status's creator, as it does for `pr-triage/verdict`. Nothing merges
+on it yet, and no ruleset requires it.
 
 #### Re-triage and the commit binding
 
@@ -635,7 +664,8 @@ exactly: method, URL, body and headers.
 | `DELETE /repos/{r}/issues/{n}/labels/{name}` | Remove label (rule-1 names only) |
 | `POST /repos/{r}/issues/{n}/comments` | Create comment |
 | `PATCH /repos/{r}/issues/comments/{id}` | Edit comment (body only) |
-| `POST /repos/{r}/statuses/{sha}` | Set status |
+| `POST /repos/{r}/statuses/{sha}` | Set status (`status_context` only) |
+| `POST /repos/{r}/statuses/{sha}` | Set automerge status (`automerge_context` only) |
 | `POST /repos/{r}/labels` | Create watch label (R10's three `rollout:` labels only) |
 | `POST /repos/{r}/issues/{n}/labels` | Add watch label (R10's three `rollout:` labels only) |
 

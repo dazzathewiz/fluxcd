@@ -88,6 +88,8 @@ Validation is local and manual — see below.
   Without `--kustomization-file`, dry-run mode fails.
 - Then: push → PR → merge → the `apps` Kustomization polls every 5 minutes
   (`interval: 5m`, `orchestration/apps.yaml`) and picks it up on its own.
+- **Who merges:** the repo owner, or the merger App for a PR whose
+  `pr-triage/automerge-eligible` status is `success`.
 - **A bad deploy is fixed by `git revert`, never by `kubectl apply -k` or
   `kubectl delete` used as a repair tool.** `prune: true` is set on the `apps`
   Kustomization, so a revert genuinely removes the objects Flux owns. A manual

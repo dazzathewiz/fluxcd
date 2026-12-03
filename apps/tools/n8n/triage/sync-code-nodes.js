@@ -32,10 +32,11 @@ const TOKEN = "$('Installation token').first().json";
 const HEADERS = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
 const APP_TOKEN = `=token {{ ${TOKEN}.body.token }}`;
 
-// The only writes any workflow may make. labels are rule 1's names and context
-// the status context, both from config.yaml (rules.js pins them). watchLabels
-// are R10's three rollout labels (rules.js WATCH_LABELS).
-function writeTemplates(labels, context, watchLabels) {
+// The only writes any workflow may make. labels are rule 1's names, context
+// the status context and automergeContext the automerge-eligible one, all from
+// config.yaml (rules.js validates them). watchLabels are R10's three rollout
+// labels (rules.js WATCH_LABELS).
+function writeTemplates(labels, context, watchLabels, automergeContext) {
   const list = `[${labels.map((l) => `'${l}'`).join(', ')}]`;
   const wlist = `[${(watchLabels || []).map((l) => `'${l}'`).join(', ')}]`;
   const repo = `'https://api.github.com/repos/' + ${A}.repo`;
@@ -75,6 +76,11 @@ function writeTemplates(labels, context, watchLabels) {
       node: 'Set status', method: 'POST', path: 'POST /repos/{r}/statuses/{sha}',
       url: `=https://api.github.com/repos/{{ ${A}.repo }}/statuses/{{ ${A}.sha }}`,
       jsonBody: `={{ JSON.stringify({ state: ${A}.state, context: '${context}', description: ${A}.description }) }}`,
+    },
+    {
+      node: 'Set automerge status', method: 'POST', path: 'POST /repos/{r}/statuses/{sha} (automerge-eligible)',
+      url: `=https://api.github.com/repos/{{ ${A}.repo }}/statuses/{{ ${A}.sha }}`,
+      jsonBody: `={{ JSON.stringify({ state: ${A}.state, context: '${automergeContext}', description: ${A}.description }) }}`,
     },
     {
       node: 'Create watch label', method: 'POST', path: 'POST /repos/{r}/labels (R10 labels only)',
@@ -124,10 +130,10 @@ const headerMap = (p) => {
 
 // Problems with one workflow's requests, and the writes that pass.
 // labels and context: from config.yaml.
-function checkWrites(wf, labels, context, watchLabels) {
+function checkWrites(wf, labels, context, watchLabels, automergeContext) {
   const problems = [];
   const writes = [];
-  const templates = writeTemplates(labels, context, watchLabels);
+  const templates = writeTemplates(labels, context, watchLabels, automergeContext);
   const isPublish = wf.id === PUBLISH_ID;
   for (const node of wf.nodes) {
     const p = node.parameters || {};
@@ -270,7 +276,7 @@ for (const file of files) {
   }
 
   if (wf.id === PUBLISH_ID) publishSeen = true;
-  const checked = checkWrites(wf, LABELS, config.status_context, WATCH_LABELS);
+  const checked = checkWrites(wf, LABELS, config.status_context, WATCH_LABELS, config.automerge_context);
   for (const p of checked.problems) fail(`${file}: ${p}`);
   for (const w of checked.writes) found.push(`${file}: ${w.path} in "${w.node}"`);
 

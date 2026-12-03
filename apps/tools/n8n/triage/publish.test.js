@@ -34,6 +34,8 @@ const APP_ID = '4242';
 const INSTALLATION = '77';
 const APP_SLUG = 'dtw-pr-triage';
 const APP_LOGIN = 'dtw-pr-triage[bot]';
+// The repository owner, as the repo API names it.
+const OWNER = 'repo-owner';
 const PATTERNS = ['/example-private-term/'];
 const RS1 = 'r111111111111.c111111111111';
 const RS2 = 'r222222222222.c222222222222';
@@ -61,8 +63,8 @@ function makeGithub(db) {
   const prJson = (pr) => ({
     number: pr.number, url: `${API}/pulls/${pr.number}`, issue_url: `${API}/issues/${pr.number}`, html_url: `https://github.com/${REPO}/pull/${pr.number}`,
     state: 'open', draft: !!pr.draft, title: pr.title, body: '', created_at: pr.created_at, user: { login: pr.user },
-    head: { sha: pr.head_sha, ref: `renovate/x-${pr.number}` }, base: { repo: { full_name: REPO, url: API } },
-    labels: pr.labels.map((name) => ({ name })), mergeable: true, mergeable_state: 'clean',
+    head: { sha: pr.head_sha, ref: `renovate/x-${pr.number}` }, base: { repo: { full_name: REPO, url: API, owner: { login: OWNER } } },
+    labels: pr.labels.map((name) => ({ name })), mergeable: true, mergeable_state: 'clean', changed_files: (pr.files || []).length,
   });
   const event = (pr, ev, name, actor) => pr.events.push({ id: 100000 + (++seq), event: ev, label: name ? { name } : undefined, actor: { login: actor }, created_at: now() });
   const appAuth = (hd) => hd.Authorization === 'token inst-token-1';
@@ -97,7 +99,7 @@ function makeGithub(db) {
     if ((m = p.match(/^\/pulls\/(\d+)(\/files)?$/))) {
       const pr = state.prs[m[1]];
       if (!pr) return { statusCode: 404, headers: {}, body: {} };
-      return m[2] ? { statusCode: 200, headers: {}, body: [] } : { statusCode: 200, headers: {}, body: prJson(pr) };
+      return m[2] ? { statusCode: 200, headers: {}, body: pr.files || [] } : { statusCode: 200, headers: {}, body: prJson(pr) };
     }
     if ((m = p.match(/^\/issues\/(\d+)\/(events|comments|labels)(?:\/(.+))?$/))) {
       const pr = state.prs[m[1]];
@@ -129,7 +131,7 @@ function makeGithub(db) {
       return { statusCode: 200, headers: {}, body: JSON.parse(JSON.stringify(c)) };
     }
     if (method === 'POST' && (m = p.match(/^\/statuses\/([0-9a-f]{40})$/))) {
-      const s = Object.assign({ creator: { login: APP_LOGIN } }, body);
+      const s = Object.assign({ creator: { login: state.statusCreator || APP_LOGIN } }, body);
       (state.statuses[m[1]] = state.statuses[m[1]] || []).unshift(s);
       return { statusCode: 201, headers: {}, body: s };
     }
@@ -141,11 +143,11 @@ function makeGithub(db) {
     return state.prs[number];
   };
   // A person adds or removes a label.
-  const person = (number, ev, name) => {
+  const person = (number, ev, name, who) => {
     const p = state.prs[number];
     if (ev === 'labeled' && !p.labels.includes(name)) p.labels.push(name);
     if (ev === 'unlabeled') p.labels = p.labels.filter((n) => n !== name);
-    event(p, ev, name, 'a-person');
+    event(p, ev, name, who || 'a-person');
   };
   // A new commit (Renovate force-pushes).
   const push = (number, headSha) => {
@@ -175,11 +177,17 @@ function env() {
   };
   const triageComments = (number) => gh.state.prs[number].comments.map((id) => gh.state.comments[id]).filter((c) => rules.parseMarker(c.body));
   const managed = (number) => gh.state.prs[number].labels.filter((n) => rules.managedLabels(CONFIG).includes(n));
-  const status = (headSha) => (gh.state.statuses[headSha] || [])[0] || null;
-  return { db, gh, verdict, poll, triageComments, managed, status };
+  // The newest status per context (GitHub lists a commit's statuses newest first).
+  const ofContext = (ctx) => (headSha) => (gh.state.statuses[headSha] || []).find((s) => s.context === ctx) || null;
+  const status = ofContext('pr-triage/verdict');
+  const automerge = ofContext('pr-triage/automerge-eligible');
+  return { db, gh, verdict, poll, triageComments, managed, status, automerge };
 }
 
 const S = { a: sha('a'), b: sha('b'), c: sha('c'), d: sha('d'), e: sha('e') };
+// A commit status write (either context) on a head SHA.
+const STATUS_WRITE = (s) => `POST /repos/${REPO}/statuses/${s}`;
+const appWrites = (r) => r.writes.filter((w) => !w.includes('access_tokens'));
 
 // ------------------------------------------------------------ the state machine end to end
 
@@ -210,6 +218,10 @@ test('each verdict gets its label, one comment and one status; the next run writ
   assert.ok(!('app_login' in db), 'the login comes from config, never stored');
   assert.equal(db.comment_id, t.triageComments(301)[0].id);
 
+  // pr-triage/automerge-eligible follows on the next run, once each verdict is published.
+  const am = await t.poll();
+  assert.deepEqual(appWrites(am), Object.values(S).map(STATUS_WRITE));
+  Object.values(S).forEach((s) => assert.equal(t.automerge(s).state, 'failure'));
   const again = await t.poll();
   assert.deepEqual(again.writes, []);
   assert.deepEqual(again.appCalls, [], 'no token is even requested');
@@ -228,6 +240,7 @@ test('same verdict under a new ruleset: the comment is edited in place and the s
   assert.deepEqual(r.writes.filter((w) => !w.includes('access_tokens')), [
     `PATCH /repos/${REPO}/issues/comments/${c1.id}`,
     `POST /repos/${REPO}/statuses/${S.a}`,
+    STATUS_WRITE(S.a),
   ]);
   const [c2] = t.triageComments(310);
   assert.equal(c2.id, c1.id);
@@ -254,6 +267,7 @@ test('changed verdict: the label is swapped, merge is removed, and a new comment
     `DELETE /repos/${REPO}/issues/320/labels/triage%3Areview`,
     `DELETE /repos/${REPO}/issues/320/labels/merge`,
     `POST /repos/${REPO}/issues/320/labels`,
+    STATUS_WRITE(S.a),
   ]);
   assert.deepEqual(t.managed(320), ['triage:deep-review']);
   const cs = t.triageComments(320);
@@ -273,7 +287,7 @@ test('new head SHA: verdict and outcome labels are reset, the override ends, and
   // A person applies merge-watched on the first commit: an override for it.
   t.gh.person(330, 'labeled', 'merge-watched');
   const held = await t.poll();
-  assert.deepEqual(held.writes, []);
+  assert.deepEqual(appWrites(held), [STATUS_WRITE(S.a)], 'only the automerge status, set under the override too');
   assert.equal(t.db.publications[`${REPO}#330@${S.a}`].human_override, true);
   assert.equal(t.db.publications[`${REPO}#330@${S.a}`].override_label, 'merge-watched');
   // Renovate pushes a new commit, triaged low-risk.
@@ -305,7 +319,7 @@ test('human-added label: no label writes on that SHA, and a ruleset change only 
   t.verdict(340, S.a, 'low-risk', RS2, ['all low-risk conditions hold']);
   const r = await t.poll({ ruleset: RS2 });
   const [c] = t.triageComments(340);
-  assert.deepEqual(r.writes.filter((w) => !w.includes('access_tokens')), [`PATCH /repos/${REPO}/issues/comments/${c.id}`]);
+  assert.deepEqual(r.writes.filter((w) => !w.includes('access_tokens')), [`PATCH /repos/${REPO}/issues/comments/${c.id}`, STATUS_WRITE(S.a)]);
   assert.match(c.body, /changed by hand/);
   assert.ok(!c.body.includes('a-person'), 'the actor is evidence in the database, never in the comment');
   assert.deepEqual(t.managed(340).sort(), ['triage:deep-review', 'triage:review']);
@@ -321,7 +335,8 @@ test('human-removed label: it is not re-added', async () => {
   await t.poll();
   t.gh.person(350, 'unlabeled', 'triage:low-risk');
   const r = await t.poll();
-  assert.deepEqual(r.writes, []);
+  assert.deepEqual(appWrites(r), [STATUS_WRITE(S.a)]);
+  assert.equal(t.automerge(S.a).state, 'failure', 'a hand-removed label is not the App\'s low-risk');
   t.verdict(350, S.a, 'review', RS2);
   const again = await t.poll({ ruleset: RS2 });
   assert.ok(!again.writes.some((w) => /labels/.test(w)), JSON.stringify(again.writes));
@@ -468,6 +483,7 @@ test('a failed write never blocks: the run records failed, clears its ETags, and
   assert.equal(retry.run.publish, 'published');
   assert.deepEqual(t.managed(430), ['triage:review']);
   assert.equal(t.triageComments(430).length, 1);
+  assert.deepEqual(appWrites(await t.poll()), [STATUS_WRITE(S.a)]);
   assert.equal((await t.poll()).writes.length, 0);
 });
 
@@ -679,22 +695,23 @@ test('the sub-workflow saves nothing, only the poll and the watcher may call it,
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const LABELS = rules.managedLabels(CONFIG);
 const WATCH_LABELS = Object.values(rules.WATCH_LABELS);
-const problems = (wf) => checkWrites(wf, LABELS, CONFIG.status_context, WATCH_LABELS).problems.join('\n');
+const problems = (wf) => checkWrites(wf, LABELS, CONFIG.status_context, WATCH_LABELS, CONFIG.automerge_context).problems.join('\n');
 const WATCH = JSON.parse(read('workflows/triage-watch.json'));
 
-test('allowlist: exactly the nine writes, all in the sub-workflow, reached through the gate', () => {
-  const pub = checkWrites(h.PUBLISH, LABELS, CONFIG.status_context, WATCH_LABELS);
+test('allowlist: exactly the ten writes, all in the sub-workflow, reached through the gate', () => {
+  const pub = checkWrites(h.PUBLISH, LABELS, CONFIG.status_context, WATCH_LABELS, CONFIG.automerge_context);
   assert.deepEqual(pub.problems, []);
-  assert.deepEqual(pub.writes.map((w) => w.path).sort(), writeTemplates(LABELS, CONFIG.status_context, WATCH_LABELS).map((t) => t.path).sort());
+  assert.deepEqual(pub.writes.map((w) => w.path).sort(), writeTemplates(LABELS, CONFIG.status_context, WATCH_LABELS, CONFIG.automerge_context).map((t) => t.path).sort());
   assert.deepEqual(pub.writes.map((w) => w.path).sort(), [
     'DELETE /repos/{r}/issues/{n}/labels/{name}', 'PATCH /repos/{r}/issues/comments/{id}', 'POST /app/installations/{id}/access_tokens',
     'POST /repos/{r}/issues/{n}/comments', 'POST /repos/{r}/issues/{n}/labels', 'POST /repos/{r}/issues/{n}/labels (R10 labels only)',
     'POST /repos/{r}/labels', 'POST /repos/{r}/labels (R10 labels only)', 'POST /repos/{r}/statuses/{sha}',
+    'POST /repos/{r}/statuses/{sha} (automerge-eligible)',
   ]);
-  const poll = checkWrites(h.POLL, LABELS, CONFIG.status_context, WATCH_LABELS);
+  const poll = checkWrites(h.POLL, LABELS, CONFIG.status_context, WATCH_LABELS, CONFIG.automerge_context);
   assert.deepEqual(poll.problems, []);
   assert.deepEqual(poll.writes.map((w) => w.node), ['Publish']);
-  const watch = checkWrites(WATCH, LABELS, CONFIG.status_context, WATCH_LABELS);
+  const watch = checkWrites(WATCH, LABELS, CONFIG.status_context, WATCH_LABELS, CONFIG.automerge_context);
   assert.deepEqual(watch.problems, []);
   assert.deepEqual(watch.writes.map((w) => w.node), ['Publish']);
 });
@@ -931,4 +948,138 @@ test('a slug mismatch at GET /app writes nothing and marks the run not ok', asyn
   assert.deepEqual([chk.parameters.method, chk.parameters.url], ['GET', '=https://api.github.com/app']);
   assert.deepEqual(h.PUBLISH.connections['Sign App JWT'].main[0].map((l) => l.node), ['Check App']);
   assert.deepEqual(h.PUBLISH.connections['App matches'].main.map((b) => b.map((l) => l.node)), [['Installation token'], ['Result']]);
+});
+
+// ------------------------------------------------------------ pr-triage/automerge-eligible
+
+const imageFile = (name, from, to) => ({
+  filename: `apps/x/${name}/deployment.yaml`,
+  patch: `@@ -20,7 +20,7 @@ spec:\n     spec:\n       containers:\n       - name: ${name}\n-        image: example/${name}:${from}\n+        image: example/${name}:${to}\n         env:\n`,
+});
+const chartFile = (dir) => ({
+  filename: `${dir}/thing/helmrelease.yaml`,
+  patch: '@@ -9,7 +9,7 @@ spec:\n   chart:\n     spec:\n       chart: thing\n-      version: 1.2.3\n+      version: 1.2.4\n       sourceRef:\n',
+});
+
+test('automerge: a low-risk image PR gets success from the App the run after its verdict, and never a duplicate post', async () => {
+  const t = env();
+  t.gh.pr(500, S.a, { files: [imageFile('grafana', '13.3.1', '13.3.2')] });
+  t.verdict(500, S.a, 'low-risk', RS1, ['all low-risk conditions hold']);
+  const first = await t.poll();
+  assert.equal(first.plans[0].automerge, null, 'nothing until the verdict is published on this SHA');
+  assert.equal(t.automerge(S.a), null);
+  const second = await t.poll();
+  assert.deepEqual(appWrites(second), [STATUS_WRITE(S.a)]);
+  const st = t.automerge(S.a);
+  assert.deepEqual([st.state, st.context, st.creator.login, st.description], ['success', 'pr-triage/automerge-eligible', APP_LOGIN, rules.AUTOMERGE_DESCRIPTIONS.class]);
+  const pub = t.db.publications[`${REPO}#500@${S.a}`];
+  assert.deepEqual([pub.automerge_state, pub.automerge_description], ['success', rules.AUTOMERGE_DESCRIPTIONS.class]);
+  const third = await t.poll();
+  assert.deepEqual(third.writes, [], 'unchanged state and description: no post');
+  // no-automerge: the description changes, so it is posted once.
+  t.gh.person(500, 'labeled', 'no-automerge');
+  const opted = await t.poll();
+  assert.deepEqual(appWrites(opted), [STATUS_WRITE(S.a)]);
+  assert.deepEqual([t.automerge(S.a).state, t.automerge(S.a).description], ['failure', rules.AUTOMERGE_DESCRIPTIONS['no-automerge']]);
+  assert.deepEqual(t.managed(500), ['triage:low-risk'], 'no-automerge is not an override and the App never touches it');
+  assert.ok(t.gh.state.prs[500].labels.includes('no-automerge'));
+  assert.deepEqual((await t.poll()).writes, []);
+});
+
+test('automerge: a low-risk chart under apps/ and a low-risk chart under infrastructure/ are not eligible', async () => {
+  const t = env();
+  t.gh.pr(510, S.a, { files: [chartFile('apps/x')] });
+  t.gh.pr(511, S.b, { files: [chartFile('infrastructure/configs')] });
+  t.verdict(510, S.a, 'low-risk', RS1, ['all low-risk conditions hold']);
+  t.verdict(511, S.b, 'low-risk', RS1, ['all low-risk conditions hold']);
+  await t.poll();
+  await t.poll();
+  assert.deepEqual([t.automerge(S.a).state, t.automerge(S.a).description], ['failure', rules.AUTOMERGE_DESCRIPTIONS.kind]);
+  assert.deepEqual([t.automerge(S.b).state, t.automerge(S.b).description], ['failure', rules.AUTOMERGE_DESCRIPTIONS.paths]);
+});
+
+test('automerge: under a human override the verdict status is held, the automerge status is still posted', async () => {
+  const t = env();
+  t.gh.pr(520, S.a, { files: [chartFile('apps/x')] });
+  t.verdict(520, S.a, 'review');
+  await t.poll();
+  await t.poll();
+  assert.equal(t.automerge(S.a).state, 'failure');
+  const verdictBefore = t.gh.state.statuses[S.a].filter((x) => x.context === 'pr-triage/verdict').length;
+  // The owner approves: merge is a managed label, so this is an override too.
+  t.gh.person(520, 'labeled', 'merge', OWNER);
+  const r = await t.poll();
+  assert.equal(r.plans[0].human_override, true);
+  assert.equal(r.plans[0].status, null, 'pr-triage/verdict keeps its override behaviour');
+  assert.deepEqual(appWrites(r), [STATUS_WRITE(S.a)]);
+  assert.deepEqual([t.automerge(S.a).state, t.automerge(S.a).description], ['success', rules.AUTOMERGE_DESCRIPTIONS.approval]);
+  assert.equal(t.gh.state.statuses[S.a].filter((x) => x.context === 'pr-triage/verdict').length, verdictBefore);
+  assert.deepEqual(t.managed(520).sort(), ['merge', 'triage:review'], 'the App leaves the labels alone');
+  // A merge label from anyone else is not an approval.
+  t.gh.pr(521, S.b, { files: [chartFile('apps/x')] });
+  t.verdict(521, S.b, 'review');
+  await t.poll();
+  t.gh.person(521, 'labeled', 'merge', 'a-bot-account');
+  await t.poll();
+  assert.deepEqual([t.automerge(S.b).state, t.automerge(S.b).description], ['failure', rules.AUTOMERGE_DESCRIPTIONS['approval-actor']]);
+});
+
+test('automerge: a readback that does not show the App as creator fails the run, and the next run posts again', async () => {
+  const t = env();
+  t.gh.pr(530, S.a, { files: [imageFile('tautulli', '1.0.0', '1.0.1')] });
+  t.verdict(530, S.a, 'low-risk', RS1, ['all low-risk conditions hold']);
+  await t.poll();
+  t.gh.state.statusCreator = 'someone-else';
+  const r = await t.poll();
+  assert.equal(r.run.publish, 'failed');
+  assert.equal(r.run.ok, false);
+  assert.ok(!t.db.publications[`${REPO}#530@${S.a}`].automerge_state, 'not recorded until read back as sent');
+  t.gh.state.statusCreator = null;
+  const retry = await t.poll();
+  assert.deepEqual(appWrites(retry), [STATUS_WRITE(S.a)]);
+  assert.equal(retry.run.publish, 'published');
+  assert.equal(t.db.publications[`${REPO}#530@${S.a}`].automerge_state, 'success');
+});
+
+test('automerge: a new commit drops the owner\'s merge label and gets no status until it is triaged', async () => {
+  const t = env();
+  t.gh.pr(540, S.a, { files: [chartFile('apps/x')] });
+  t.verdict(540, S.a, 'review');
+  await t.poll();
+  t.gh.person(540, 'labeled', 'merge', OWNER);
+  await t.poll();
+  assert.equal(t.automerge(S.a).state, 'success');
+  // Renovate pushes. The run that first triages the new head removes merge
+  // (rule 4) and sets no automerge status on it yet.
+  t.gh.push(540, S.b);
+  const reset = await t.poll();
+  assert.ok(reset.writes.includes(`DELETE /repos/${REPO}/issues/540/labels/merge`), JSON.stringify(reset.writes));
+  assert.equal(reset.plans[0].automerge, null);
+  assert.equal(t.automerge(S.b), null);
+  assert.ok(!t.gh.state.prs[540].labels.includes('merge'));
+  // The next run: the old approval does not carry over.
+  await t.poll();
+  assert.equal(t.automerge(S.b).state, 'failure');
+  assert.notEqual(t.automerge(S.b).description, rules.AUTOMERGE_DESCRIPTIONS.approval);
+});
+
+test('planPublish: an untriaged head SHA plans no automerge status', () => {
+  const plan = rules.planPublish({ repo: REPO, number: 1, head_sha: S.a, labels: ['merge'], comments: { list: [{ statusCode: 200, headers: {}, body: [] }] } }, null, null,
+    [{ statusCode: 200, headers: {}, body: [] }], APP_LOGIN, { config: CONFIG, healthy: true, patterns: PATTERNS, automerge: { facts: { files: [] }, owner: OWNER, current_ruleset: RS1 } });
+  assert.deepEqual([plan.action, plan.reason, plan.automerge, plan.actions], ['skip', 'no-verdict', null, []]);
+});
+
+test('Start run, Record publish and the schema carry the automerge columns', () => {
+  const poll = h.POLL;
+  const q = (n) => h.nodeOf(poll, n).parameters.query;
+  assert.match(q('Start run'), /'automerge_state', p\.automerge_state, 'automerge_description', p\.automerge_description/);
+  assert.match(q('Start run'), /min\(t\) AS t[\s\S]*AS head_recorded,/);
+  assert.match(q('Record publish'), /automerge_state = CASE WHEN \$5 = 'published' THEN coalesce\(p\.planned -> 'automerge' ->> 'state', p\.automerge_state\)/);
+  assert.match(q('Record publish'), /automerge_description = CASE WHEN \$5 = 'published' THEN coalesce\(p\.planned -> 'automerge' ->> 'description', p\.automerge_description\)/);
+  const schema = read('triage/schema.sql');
+  assert.match(schema, /ALTER TABLE triage\.publications ADD COLUMN IF NOT EXISTS automerge_state text,\n  ADD COLUMN IF NOT EXISTS automerge_description text;/);
+  assert.match(schema, /DROP CONSTRAINT IF EXISTS publications_automerge_state_check;\nALTER TABLE triage\.publications ADD CONSTRAINT publications_automerge_state_check/);
+  // The sub-workflow's write sets only the configured context.
+  const body = h.nodeOf(h.PUBLISH, 'Set automerge status').parameters.jsonBody;
+  assert.ok(body.includes(`context: '${CONFIG.automerge_context}'`));
 });

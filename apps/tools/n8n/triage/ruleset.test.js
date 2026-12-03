@@ -78,7 +78,7 @@ test('the Triage driver refuses a run without a ruleset and stamps each verdict'
   const code = node('Triage').parameters.jsCode;
   const driver = code.slice(code.indexOf('// ==== END rules.js ===='));
   assert.match(driver, /if \(!first\.ruleset\) throw new Error/);
-  assert.equal((driver.match(/ruleset: first\.ruleset,/g) || []).length, 2, 'verdict items and the run item');
+  assert.equal((driver.match(/(?<!_)ruleset: first\.ruleset,/g) || []).length, 2, 'verdict items and the run item');
   assert.match(driver, /const carry = carryForward\(r, \(first\.previous \|\| \{\}\)\[`\$\{s\.repo\}#\$\{pr\.number\}@\$\{pr\.head\.sha\}`\]\);/);
   assert.match(driver, /checks: carry\.checks,\n\s+carried_from: carry\.carried_from,\n\s+finalise: r\.finalise === true,/);
 });
