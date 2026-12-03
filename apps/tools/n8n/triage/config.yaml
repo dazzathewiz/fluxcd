@@ -246,3 +246,12 @@ r11_mode: "on"
 
 # A failure on a change to these packages is fixed forward, never reverted.
 fix_forward_packages: [inventree/inventree]
+
+# The triage-merge CronJob. off: merges nothing; test: only the bot's drill
+# PRs; on: PRs eligible on the class or approval path. Quoted like write_mode.
+merge_mode: "test"
+# The GitHub App that merges. Its key is in the CronJob's Secret only.
+merger_app_slug: dtw-pr-merger
+# test mode: the drill PR's branch prefix, and the only paths it may change.
+drill_branch_prefix: "drill/"
+drill_paths: [apps/tools/drill/]

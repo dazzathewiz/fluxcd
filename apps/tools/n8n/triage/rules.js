@@ -161,6 +161,7 @@ const CONFIG_KEYS = [
   'watch_write_mode', 'watch_timeout_min', 'watch_stale_min', 'watch_kustomizations', 'fix_forward_packages',
   'r11_mode', 'drift_ignore',
   'automerge_context', 'automerge_paths', 'approval_excluded_paths', 'no_automerge_label',
+  'merge_mode', 'merger_app_slug', 'drill_branch_prefix', 'drill_paths',
 ];
 const UPDATE_TYPES = ['digest', 'pin', 'patch', 'minor', 'major'];
 // clusters/ and gotk-components always go to deep-review, and apps/ needs no override.
@@ -288,7 +289,27 @@ function loadConfig(text) {
     helm_index: helmIndex,
     r11_mode: r11Mode,
     drift_ignore: loadDriftIgnore(cfg.drift_ignore),
-  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg));
+  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg), loadMerger(cfg));
+}
+
+// The triage-merge CronJob (merge.js). off: no merges; test: only the bot's
+// drill PRs; on: eligible PRs. A missing merge_mode is off.
+const MERGE_MODES = ['off', 'test', 'on'];
+function loadMerger(cfg) {
+  const mode = cfg.merge_mode === undefined ? 'off' : cfg.merge_mode;
+  if (!MERGE_MODES.includes(mode)) throw new Error(`config: merge_mode must be one of ${MERGE_MODES.join(', ')}`);
+  const slug = cfg.merger_app_slug;
+  if (typeof slug !== 'string' || !APP_SLUG.test(slug) || slug === cfg.app_slug) {
+    throw new Error('config: merger_app_slug must be the merger App\'s slug, not app_slug');
+  }
+  const prefix = cfg.drill_branch_prefix;
+  if (typeof prefix !== 'string' || !/^[a-z0-9][a-z0-9._-]*\/$/.test(prefix)) throw new Error('config: drill_branch_prefix must be a branch prefix ending in /');
+  const drillPaths = asList(cfg.drill_paths);
+  drillPaths.forEach((p, i) => {
+    if (typeof p !== 'string' || !/^(?:[a-z0-9][a-z0-9._-]*\/)+$/.test(p)) throw new Error(`config: drill_paths[${i}] must be a repo directory ending in /`);
+  });
+  if (drillPaths.length === 0) throw new Error('config: drill_paths must list at least one path');
+  return { merge_mode: mode, merger_app_slug: slug, drill_branch_prefix: prefix, drill_paths: drillPaths };
 }
 
 // The pr-triage/automerge-eligible status. Paths are repo directory prefixes.
@@ -3318,7 +3339,7 @@ function planWatchPublish(watch, reads, ctx) {
 }
 
 const RULES_EXPORTS = {
-  RESULTS, VERDICTS, WRITE_MODES, CHECK_IDS,
+  RESULTS, VERDICTS, WRITE_MODES, CHECK_IDS, MERGE_MODES,
   parseConfigYaml, loadConfig, reposFromConfigLine, assertReposMatch, parseVersion, compareVersions, satisfies, classifyUpdate,
   parseRenovateTable, extractReleaseNotes, parseImageRef, imageKey, parsePatch, extractChanges,
   pathClass, sha256Hex, parseDashboard, findChartEntry, parseAuthChallenge, amd64InIndex, bodyText, bodyJson,
@@ -3328,7 +3349,7 @@ const RULES_EXPORTS = {
   publishMarker, parseMarker, managedLabels, renderTriageComment, pagedItems, isAppComment, appLoginOf,
   triageComments, findOverride, headSince, planPublish,
   AUTOMERGE_DESCRIPTIONS, AUTOMERGE_UPDATE_TYPES, automergeFacts, automergeStatus,
-  watchStaleFromConfigLine, WATCH_STATUSES, WATCH_LABELS, WATCH_LABEL_STYLES, WATCH_ACTIONS, WATCH_ACTION_TYPES, CLUSTER_PATHS,
+  watchStaleFromConfigLine, WATCH_STATUSES, IMAGE_LINE, WATCH_LABELS, WATCH_LABEL_STYLES, WATCH_ACTIONS, WATCH_ACTION_TYPES, CLUSTER_PATHS,
   clusterPath, allowedClusterPath, patchLines, manifestDocs, kustomizationFor, planWatch, watchReads, revisionSha,
   evaluateWatch, failureKeys, groupFailures, preexistingFailures, mergePreexisting, preexistingCause, sharedMembers,
   watchAction, watchAlert, outsideCode, fixForward, decodeBase64Utf8,

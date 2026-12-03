@@ -1,0 +1,170 @@
+---
+# The merger: merges at most one eligible PR per run as the merger GitHub
+# App (triage/merge.js), gated on the post-merge watches. merge_mode in
+# triage/config.yaml: off, test (drill PRs only) or on. No cluster
+# credentials; the database login is the triage_merge role, and only the
+# merge container gets the App key. See docs/n8n.md, "Merger".
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: triage-merge
+  namespace: tools
+  labels:
+    app: triage-merge
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: triage-merge
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsUser: 70
+            runAsGroup: 70
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          # read: the gate's rows into /work/gate.json. merge: GitHub, writing
+          # /work/result.json. Then the main container records the result.
+          initContainers:
+          - name: read
+            image: postgres:17.12-alpine
+            command: ["/bin/sh", "/scripts/merge-db.sh", "read"]
+            env:
+            - name: PGHOST
+              value: "n8n-db"
+            - name: PGDATABASE
+              value: "n8n"
+            - name: PGUSER
+              value: "triage_merge"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: triage-merge-secrets
+                  key: TRIAGE_MERGE_DB_PASSWORD
+            - name: WORK
+              value: "/work"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            resources:
+              requests:
+                cpu: 10m
+                memory: 16Mi
+              limits:
+                memory: 64Mi
+          - name: merge
+            image: node:26.14.0-alpine3.24
+            command: ["node", "/scripts/merge.js"]
+            env:
+            - name: WORK
+              value: "/work"
+            - name: TRIAGE_DIR
+              value: "/triage"
+            - name: GITHUB_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: triage-merge-secrets
+                  key: GITHUB_APP_ID
+            - name: GITHUB_APP_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: triage-merge-secrets
+                  key: GITHUB_APP_INSTALLATION_ID
+            - name: GITHUB_APP_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: triage-merge-secrets
+                  key: GITHUB_APP_PRIVATE_KEY
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: triage
+              mountPath: /triage
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            resources:
+              requests:
+                cpu: 20m
+                memory: 64Mi
+              limits:
+                memory: 192Mi
+          containers:
+          - name: record
+            image: postgres:17.12-alpine
+            command: ["/bin/sh", "/scripts/merge-db.sh", "record"]
+            env:
+            - name: PGHOST
+              value: "n8n-db"
+            - name: PGDATABASE
+              value: "n8n"
+            - name: PGUSER
+              value: "triage_merge"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: triage-merge-secrets
+                  key: TRIAGE_MERGE_DB_PASSWORD
+            - name: WORK
+              value: "/work"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: work
+              mountPath: /work
+            - name: tmp
+              mountPath: /tmp
+            resources:
+              requests:
+                cpu: 10m
+                memory: 16Mi
+              limits:
+                memory: 64Mi
+          volumes:
+          - name: scripts
+            configMap:
+              name: triage-merge-scripts
+          - name: triage
+            configMap:
+              name: n8n-triage
+          - name: work
+            emptyDir:
+              sizeLimit: 16Mi
+          - name: tmp
+            emptyDir:
+              sizeLimit: 16Mi

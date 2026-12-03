@@ -29,7 +29,8 @@ test('roles.sql grants only what the workflows use, inside the triage schema', (
   const sql = read('triage/roles.sql');
   const all = sql.split('\n').filter((l) => /^\s*GRANT /.test(l));
   const grants = grantsTo(sql, 'triage');
-  assert.equal(all.length, grants.length + grantsTo(sql, 'triage_render').length, 'every GRANT names triage or triage_render');
+  assert.equal(all.length, grants.length + grantsTo(sql, 'triage_render').length + grantsTo(sql, 'triage_merge').length,
+    'every GRANT names triage, triage_render or triage_merge');
   for (const g of grants) {
     assert.ok(!/\b(DELETE|TRUNCATE|ALL|REFERENCES|TRIGGER|CREATE)\b/.test(g), `too broad: ${g}`);
     assert.match(g, /\bTO triage;$/);
@@ -82,7 +83,7 @@ test('triage_render: claims and finishes requests and inserts renders, nothing e
 test('the render password reaches the initContainer from n8n-secrets, and the CronJob from its own Secret', () => {
   const es = read('externalsecret.yaml');
   assert.equal((es.match(/property: triage-render-db-password/g) || []).length, 2, 'one field, read by both ExternalSecrets');
-  const own = es.slice(es.indexOf('  name: triage-render-secrets'));
+  const own = es.slice(es.indexOf('  name: triage-render-secrets')).split(/^---$/m)[0];
   assert.deepEqual(Array.from(own.matchAll(/- secretKey: ([A-Z0-9_]+)/g)).map((m) => m[1]), ['TRIAGE_RENDER_DB_PASSWORD'], 'that value and nothing else');
   const init = read('deployment.yaml').split(/^      - name: import-workflows$/m)[0];
   assert.match(init, /- name: TRIAGE_RENDER_DB_PASSWORD\n\s+valueFrom:\n\s+secretKeyRef:\n\s+name: n8n-secrets\n\s+key: TRIAGE_RENDER_DB_PASSWORD/);
