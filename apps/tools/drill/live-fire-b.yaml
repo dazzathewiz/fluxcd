@@ -1,0 +1,8 @@
+# Merger live-fire drill B. Not referenced by any kustomization.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: merger-live-fire-b
+  namespace: tools
+data:
+  run: "1"
