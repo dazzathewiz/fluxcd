@@ -63,9 +63,10 @@ const watch = (id, pr, status, targets, min, extra) => Object.assign({
 
 // A stubbed GitHub: routes by method and path; records every call.
 function stub(prs, opts) {
-  const o = Object.assign({ slug: 'dtw-pr-merger', granted: m.TOKEN_PERMISSIONS, merge: () => 200, issues: {}, tokenStatus: 201 }, opts || {});
+  const o = Object.assign({ slug: 'dtw-pr-merger', granted: m.TOKEN_PERMISSIONS, merge: () => 200, issues: {}, tokenStatus: 201, closed: [], graphql: null }, opts || {});
   const calls = [];
-  const by = (n) => prs.find((p) => p.number === n);
+  // Open PRs first, then closed (merged) ones the run may read.
+  const by = (n) => prs.find((p) => p.number === n) || o.closed.find((p) => p.number === n);
   const http = async (req) => {
     calls.push({ method: req.method, url: req.url, body: req.body, auth: req.headers.Authorization || null });
     assert.ok(req.url.startsWith(`${API}/`), req.url);
@@ -86,15 +87,28 @@ function stub(prs, opts) {
     }
     assert.equal(req.headers.Authorization, `token ${TOKEN}`, `${req.method} ${p} uses the installation token`);
     if (req.method === 'GET' && p === `/repos/${REPO}`) return ok({ owner: { login: OWNER }, default_branch: 'main' });
+    if (req.method === 'GET' && p === `/repos/${REPO}/pulls` && req.url.includes('state=all')) {
+      // Every PR, newest first: the existing-revert search.
+      const all = prs.concat(o.closed).map((x) => ({ number: x.number, created_at: x.created_at, user: x.user, body: x.body || '', state: x.state || 'open' }));
+      return ok(all.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)));
+    }
+    if (req.method === 'POST' && p === '/graphql') {
+      assert.ok(o.graphql, 'no GraphQL expected');
+      return o.graphql(req.body);
+    }
     if (req.method === 'GET' && p === `/repos/${REPO}/pulls`) {
-      const list = prs.map((x) => ({ number: x.number, draft: x.draft, created_at: x.created_at, labels: x.labels, user: x.user, head: x.head }));
+      const list = prs.map((x) => ({ number: x.number, draft: x.draft, created_at: x.created_at, labels: x.labels, user: x.user, head: x.head, body: x.body || '' }));
       // Two pages, to prove paging is followed.
       if (!req.url.includes('page=2')) return ok(list.slice(0, 1), { link: `<${API}/repos/${REPO}/pulls?page=2>; rel="next"` });
       return ok(list.slice(1));
     }
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/)) && req.method === 'GET') {
       const x = by(Number(mm[1]));
-      return ok({ number: x.number, draft: x.draft, mergeable: x.mergeable, changed_files: x.changed_files, user: x.user, head: x.head });
+      return ok({
+        number: x.number, draft: x.draft, mergeable: x.mergeable, changed_files: x.changed_files, user: x.user, head: x.head, body: x.body || '',
+        labels: x.labels || [], title: x.title || `PR ${x.number}`, node_id: `PR_node${x.number}`,
+        merged_at: x.merged_at || null, merge_commit_sha: x.merge_commit_sha || null, merged_by: x.merged_by ? { login: x.merged_by } : null,
+      });
     }
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)\/files$/))) return ok(by(Number(mm[1])).files);
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/commits\/([0-9a-f]{40})\/statuses$/))) {
@@ -103,7 +117,7 @@ function stub(prs, opts) {
     }
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/events$/))) {
       const n = Number(mm[1]);
-      return ok(by(n) ? by(n).events : (o.issues[n] || {}).events || []);
+      return ok(by(n) && by(n).events ? by(n).events : (o.issues[n] || {}).events || []);
     }
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)$/))) return ok({ labels: ((o.issues[Number(mm[1])] || {}).labels || []).map((name) => ({ name })) });
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)\/merge$/)) && req.method === 'PUT') {
@@ -161,12 +175,18 @@ test('gate: a target whose latest watch failed or timed out stops the run', asyn
   }
 });
 
-test('gate: failed, then a later ok watch on that target, is open again', () => {
+test('gate: a failed watch holds until the watcher resolves it; the merger computes no later-ok itself', () => {
+  // A later ok watch on the same target no longer opens the gate by itself.
   const gate = { watches: [watch(1, 50, 'failed', ['a'], 10), watch(2, 51, 'ok', ['a'], 20)], merges: [] };
-  assert.equal(m.gateFromRows(gate, [REPO]).state, 'open');
-  // A later ok on another target clears nothing.
-  const other = { watches: [watch(1, 50, 'failed', ['a'], 10), watch(2, 51, 'ok', ['b'], 20)], merges: [] };
-  assert.equal(m.gateFromRows(other, [REPO]).state, 'rollout-failed');
+  assert.equal(m.gateFromRows(gate, [REPO]).state, 'rollout-failed');
+  // Each resolution the watcher (later-ok, pruned) or the merger (owner-cleared) records opens it.
+  for (const resolution of ['later-ok', 'pruned', 'owner-cleared']) {
+    gate.watches[0] = watch(1, 50, 'failed', ['a'], 10, { resolved_at: at(30), resolution });
+    assert.equal(m.gateFromRows(gate, [REPO]).state, 'open', resolution);
+  }
+  // Pruned: the drill whose Deployment a revert removed never gets a later ok, and still opens.
+  const pruned = { watches: [watch(1, 293, 'failed', ['kustomization apps', 'deployment tools/drill'], 10, { resolved_at: at(40), resolution: 'pruned' })], merges: [] };
+  assert.equal(m.gateFromRows(pruned, [REPO]).state, 'open');
 });
 
 test('gate: failed, then the owner removed every rollout label after the failure, is open', async () => {
@@ -175,6 +195,8 @@ test('gate: failed, then the owner removed every rollout label after the failure
   const r = await runWith('on', [renovatePr(1)], { gate, issues: { 50: { labels: [], events } } });
   assert.deepEqual(r.result.detail.gate, { state: 'open', prs: [] });
   assert.equal(merged(r), 1);
+  // Recorded as owner-cleared through merger_resolve (merge-db.sh).
+  assert.deepEqual(r.result.resolved, [1]);
 });
 
 test('gate: removal by anyone but the owner, before the failure, or with a label left, keeps it stopped', () => {
@@ -197,6 +219,219 @@ test('gate: removal by a non-owner keeps the run stopped end to end', async () =
   const r = await runWith('on', [renovatePr(1)], { gate, issues: { 50: { labels: [], events } } });
   assert.equal(r.result.detail.gate.state, 'rollout-failed');
   assert.equal(r.puts.length, 0);
+});
+
+// ------------------------------------------------------------ auto-revert
+
+const MERGER = 'dtw-pr-merger[bot]';
+const DRILL_FILES = [
+  { filename: 'apps/tools/drill/deploy.yaml', status: 'added', patch: '@@ -0,0 +1,3 @@\n+kind: Deployment\n+metadata:\n+  name: drill' },
+  { filename: 'apps/tools/drill/kustomization.yaml', status: 'modified', patch: '@@ -1,2 +1,3 @@\n resources:\n - netpol.yaml\n+- deploy.yaml' },
+];
+const INVERSE_FILES = [
+  { filename: 'apps/tools/drill/deploy.yaml', status: 'removed', patch: '@@ -1,3 +0,0 @@\n-kind: Deployment\n-metadata:\n-  name: drill' },
+  { filename: 'apps/tools/drill/kustomization.yaml', status: 'modified', patch: '@@ -1,3 +1,2 @@\n resources:\n - netpol.yaml\n-- deploy.yaml' },
+];
+// Drill A (#400), merged by the merger; its watch (id 1) failed.
+const mergedDrill = (extra) => Object.assign({
+  number: 400, created_at: at(5), state: 'closed', user: { login: BOT }, head: { sha: sha(400), ref: 'drill/l9-a', repo: { full_name: REPO } },
+  body: 'drill A', title: 'drill: L9 A', merged_at: at(20), merge_commit_sha: sha(9001), merged_by: MERGER, changed_files: 2, files: DRILL_FILES, labels: [],
+}, extra || {});
+const failGate = (wextra, extra) => Object.assign({
+  watches: [watch(1, 400, 'failed', ['kustomization apps', 'deployment tools/drill'], 20, Object.assign({ action: 'revert' }, wextra || {}))],
+  merges: [{ repo: REPO, pr: 400, merge_sha: sha(9001), merged_at: at(20), path: 'test' }],
+  reverts: [],
+}, extra || {});
+const created = (n) => () => ({ status: 200, headers: {}, body: { data: { revertPullRequest: { revertPullRequest: { number: n } } } } });
+// The merger's revert of #400, open, with the triage App's success.
+const revertPr = (n, extra) => Object.assign({
+  number: n, draft: false, created_at: at(60), labels: [], user: { login: MERGER },
+  head: { sha: sha(n), ref: 'revert-400-drill/l9-a', repo: { full_name: REPO } }, body: m.revertBody(REPO, 400, sha(9001)),
+  mergeable: true, changed_files: 2, files: INVERSE_FILES,
+  statuses: [{ context: 'pr-triage/automerge-eligible', state: 'success', creator: { login: TRIAGE_APP }, created_at: at(61), id: n * 10 }],
+  events: [],
+}, extra || {});
+const graphqlCalls = (r) => r.calls.filter((c) => c.url.endsWith('/graphql'));
+
+test('auto-revert: a failed merger merge with action revert gets one revert PR, through GraphQL; nothing merges', async () => {
+  let vars = null;
+  const graphql = (body) => { vars = body.variables; assert.equal(body.query, m.REVERT_MUTATION); return created(411)(); };
+  const r = await runWith('test', [drillPr(410)], { gate: failGate(), closed: [mergedDrill()], graphql });
+  assert.deepEqual(r.result.revert, { repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: 411, error: null });
+  assert.equal(r.result.detail.revert, 'revert-opened');
+  assert.deepEqual(r.result.detail.gate, { state: 'rollout-failed', prs: [400] });
+  assert.equal(r.puts.length, 0, 'B is not merged while A\'s failure stands');
+  assert.equal(vars.id, 'PR_node400');
+  assert.equal(vars.title, 'Revert "drill: L9 A"');
+  assert.deepEqual(rules.parseRevertMarker(vars.body), { pr: 400, merge_sha: sha(9001) });
+  assert.match(vars.body, /^rollback: revert$/m);
+  assert.ok(!/#400\b/.test(vars.body.replace(`${REPO}#400`, '')), 'names the PR only as repo#n');
+  assert.match(m.summary(r.result.detail), /revert-opened/);
+});
+
+test('auto-revert: merged_by is enough when the merges row is missing; a human merge gets none', async () => {
+  const noRow = failGate(null, { merges: [] });
+  const r = await runWith('test', [], { gate: noRow, closed: [mergedDrill()], graphql: created(411) });
+  assert.equal(r.result.revert.revert_pr, 411);
+  const human = await runWith('test', [], { gate: noRow, closed: [mergedDrill({ merged_by: OWNER })] });
+  assert.equal(human.result.revert, null);
+  assert.deepEqual(human.result.detail.reverts, [{ pr: 400, step: 'skip', reason: 'human-merge' }]);
+  assert.equal(graphqlCalls(human).length, 0);
+});
+
+test('auto-revert: never for fix-forward (L11), investigate, or no recorded action', async () => {
+  for (const action of ['fix-forward', 'investigate', null]) {
+    const r = await runWith('test', [], { gate: failGate({ action }), closed: [mergedDrill()] });
+    assert.equal(r.result.revert, null, String(action));
+    assert.equal(graphqlCalls(r).length, 0);
+    assert.equal(r.result.detail.reverts[0].reason, `action-${action || 'unknown'}`);
+    assert.equal(r.puts.length, 0);
+  }
+});
+
+test('auto-revert: one revert per merge — a recorded one, or one found by its marker', async () => {
+  // Recorded: the merger only waits for it (and tries to merge it).
+  const recorded = await runWith('test', [], { gate: failGate(null, { reverts: [{ repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: 411, error: null, attempts: 1 }] }), closed: [mergedDrill()] });
+  assert.equal(recorded.result.revert, null);
+  assert.equal(recorded.result.detail.revert, 'revert-open');
+  assert.equal(graphqlCalls(recorded).length, 0);
+  // Opened earlier by the merger but not recorded: adopted, not opened again.
+  const adopt = await runWith('test', [revertPr(411)], { gate: failGate(), closed: [mergedDrill()] });
+  assert.deepEqual(adopt.result.revert, { repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: 411, error: null });
+  assert.equal(graphqlCalls(adopt).length, 0);
+  // Opened by someone else: left to a person.
+  const theirs = await runWith('test', [revertPr(411, { user: { login: OWNER } })], { gate: failGate(), closed: [mergedDrill()] });
+  assert.equal(theirs.result.revert, null);
+  assert.equal(theirs.result.detail.reverts[0].reason, 'revert-exists');
+  assert.equal(graphqlCalls(theirs).length, 0);
+});
+
+test('auto-revert: never a revert of a revert; its failed watch stops everything as revert-failed', async () => {
+  // The failing watch is the merger's merged revert (#411).
+  const gate = {
+    watches: [watch(1, 400, 'failed', ['a'], 10, { action: 'revert', resolved_at: at(50), resolution: 'pruned' }),
+      Object.assign(watch(2, 411, 'failed', ['kustomization apps'], 40, { action: 'revert' }), { merge_sha: sha(9411) })],
+    merges: [{ repo: REPO, pr: 411, merge_sha: sha(9411), merged_at: at(40), path: 'revert' }],
+    reverts: [{ repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: 411, error: null, attempts: 1, merged_at: at(40) }],
+  };
+  const r = await runWith('test', [drillPr(410)], { gate });
+  assert.equal(r.result.revert, null);
+  assert.equal(r.result.detail.revert, 'revert-failed');
+  assert.deepEqual(r.result.detail.reverts, [{ pr: 411, step: 'failed', reason: 'revert-watch-failed' }]);
+  assert.equal(graphqlCalls(r).length + r.puts.length, 0);
+  // Same when only the merged PR's body says it is a revert.
+  const body = await runWith('test', [], { gate: failGate(null, { merges: [] }), closed: [mergedDrill({ body: m.revertBody(REPO, 399, sha(9399)) })] });
+  assert.equal(body.result.detail.revert, 'revert-failed');
+  assert.equal(graphqlCalls(body).length, 0);
+});
+
+test('auto-revert: a revert GitHub refuses is recorded and stops merging; one retry, then no more', async () => {
+  const refuse = () => ({ status: 200, headers: {}, body: { data: { revertPullRequest: null }, errors: [{ type: 'UNPROCESSABLE', message: 'merge conflict on apps/x' }] } });
+  const r = await runWith('test', [drillPr(410)], { gate: failGate(), closed: [mergedDrill()], graphql: refuse });
+  assert.deepEqual(r.result.revert, { repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: null, error: 'graphql-unprocessable' });
+  assert.equal(r.result.detail.revert, 'revert-failed');
+  assert.equal(r.puts.length, 0);
+  assert.ok(!JSON.stringify(r.result).includes('merge conflict'), 'a code, never the message');
+  const http = await runWith('test', [], { gate: failGate(), closed: [mergedDrill()], graphql: () => ({ status: 403, headers: {}, body: {} }) });
+  assert.equal(http.result.revert.error, 'github-403');
+  // After one failed try: one retry.
+  const one = { repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: null, error: 'graphql-unprocessable', attempts: 1 };
+  const retry = await runWith('test', [], { gate: failGate(null, { reverts: [one] }), closed: [mergedDrill()], graphql: created(412) });
+  assert.equal(retry.result.revert.revert_pr, 412);
+  // After two: never again.
+  const done = await runWith('test', [], { gate: failGate(null, { reverts: [Object.assign({}, one, { attempts: 2 })] }), closed: [mergedDrill()] });
+  assert.equal(done.result.revert, null);
+  assert.equal(done.result.detail.revert, 'revert-failed');
+  assert.equal(graphqlCalls(done).length, 0);
+});
+
+test('auto-revert: test mode reverts only a drill merge; on mode any merger merge; off nothing', async () => {
+  const notDrill = mergedDrill({ head: { sha: sha(400), ref: 'renovate/thing', repo: { full_name: REPO } } });
+  const gate = failGate(null, { merges: [] });
+  const t = await runWith('test', [], { gate, closed: [notDrill] });
+  assert.equal(t.result.detail.reverts[0].reason, 'not-drill');
+  const on = await runWith('on', [], { gate, closed: [notDrill], graphql: created(411) });
+  assert.equal(on.result.revert.revert_pr, 411);
+  const off = await runWith('off', [], { gate, closed: [notDrill] });
+  assert.equal(off.calls.length, 0);
+});
+
+test('auto-revert: the dry run reads everything and opens nothing', async () => {
+  const r = await runWith('test', [], { gate: failGate(), closed: [mergedDrill()], dryRun: true });
+  assert.equal(r.result.revert, null);
+  assert.equal(graphqlCalls(r).length, 0);
+  assert.equal(r.result.detail.reverts[0].error, 'dry-run');
+});
+
+// ------------------------------------------------------------ the revert path
+
+const openRevert = (extra) => failGate(null, Object.assign({ reverts: [{ repo: REPO, pr: 400, merge_sha: sha(9001), watch_id: 1, revert_pr: 411, error: null, attempts: 1 }] }, extra || {}));
+
+test('revert path: while the failure stands, only the exact revert merges, squash, recorded as path revert', async () => {
+  const r = await runWith('test', [drillPr(30), revertPr(411)], { gate: openRevert(), closed: [mergedDrill()] });
+  assert.equal(merged(r), 411);
+  assert.equal(r.result.merge.path, 'revert');
+  assert.deepEqual(r.puts.map((c) => c.body), [{ sha: sha(411), merge_method: 'squash' }]);
+  assert.equal(skipped(r, 30), 'gate-revert-only', 'B waits');
+});
+
+test('revert path: the merger re-checks independently and rejects each forgery', async () => {
+  const cases = [
+    ['an extra file', revertPr(411, { changed_files: 3, files: INVERSE_FILES.concat([{ filename: 'apps/tools/drill/x.yaml', status: 'added', patch: '@@ -0,0 +1 @@\n+x: 1' }]) }), 'revert-diff'],
+    ['a changed line', revertPr(411, { files: [INVERSE_FILES[0], Object.assign({}, INVERSE_FILES[1], { patch: '@@ -1,3 +1,2 @@\n resources:\n - netpol.yaml\n-- other.yaml' })] }), 'revert-diff'],
+    ['a file it can\'t read in full', revertPr(411, { changed_files: 3 }), 'files-incomplete'],
+    ['the wrong author', revertPr(411, { user: { login: BOT } }), 'gate-revert-only'],
+    ['no triage status', revertPr(411, { statuses: [] }), 'no-status'],
+    ['a status from someone else', revertPr(411, { statuses: [{ context: 'pr-triage/automerge-eligible', state: 'success', creator: { login: OWNER }, created_at: at(61), id: 1 }] }), 'no-status'],
+    ['the no-automerge label', revertPr(411, { labels: [{ name: 'no-automerge' }] }), 'no-automerge'],
+  ];
+  for (const [what, pr, reason] of cases) {
+    const r = await runWith('test', [pr], { gate: openRevert(), closed: [mergedDrill()] });
+    assert.equal(r.puts.length, 0, what);
+    assert.equal(skipped(r, 411), reason, what);
+  }
+  // A marker naming a human-merged PR whose watch also failed with action revert.
+  const gate = openRevert();
+  gate.watches.push(Object.assign(watch(2, 402, 'failed', ['a'], 25, { action: 'revert' }), { merge_sha: sha(9402) }));
+  const human = { number: 402, created_at: at(3), state: 'closed', user: { login: OWNER }, head: { sha: sha(402), ref: 'fix', repo: { full_name: REPO } }, body: '', merged_at: at(25), merge_commit_sha: sha(9402), merged_by: OWNER, changed_files: 1, files: [DRILL_FILES[0]] };
+  const forged = revertPr(413, { body: m.revertBody(REPO, 402, sha(9402)), changed_files: 1, files: [INVERSE_FILES[0]] });
+  const r = await runWith('test', [forged], { gate, closed: [mergedDrill(), human] });
+  assert.equal(r.puts.length, 0);
+  assert.equal(skipped(r, 413), 'revert-merge');
+  // A revert of a merge whose failure has resolved is no longer eligible.
+  const resolved = openRevert();
+  resolved.watches.push(Object.assign(watch(3, 499, 'failed', ['b'], 30, { action: 'revert' }), { merge_sha: sha(9499) }));
+  resolved.watches[0].resolved_at = at(70);
+  const other = Object.assign({}, human, { number: 499, merge_commit_sha: sha(9499) });
+  const late = await runWith('test', [revertPr(411)], { gate: resolved, closed: [mergedDrill(), other] });
+  assert.deepEqual(late.result.detail.reverts, [{ pr: 499, step: 'skip', reason: 'human-merge' }]);
+  assert.equal(late.puts.length, 0, 'not merged: its failure resolved');
+  // With another revert open, it is skipped by name.
+  resolved.reverts.push({ repo: REPO, pr: 499, merge_sha: sha(9499), watch_id: 3, revert_pr: 498, error: null, attempts: 1 });
+  const late2 = await runWith('test', [revertPr(411)], { gate: resolved, closed: [mergedDrill(), other] });
+  assert.equal(skipped(late2, 411), 'revert-not-failing');
+  assert.equal(late2.puts.length, 0);
+});
+
+test('rails: the gate stays closed until the revert\'s own watch is ok and the failure resolves', async () => {
+  const after = openRevert();
+  after.reverts[0].merged_at = at(80);
+  after.merges.push({ repo: REPO, pr: 411, merge_sha: sha(9411), merged_at: at(80), path: 'revert' });
+  // Merged, no watch yet: in-flight.
+  assert.equal(m.gateFromRows(after, [REPO]).state, 'in-flight');
+  // Its watch pending: in-flight.
+  after.watches.push(Object.assign(watch(2, 411, 'pending', ['kustomization apps'], 80), { merge_sha: sha(9411) }));
+  assert.equal(m.gateFromRows(after, [REPO]).state, 'in-flight');
+  // Its watch ok, the failure not resolved yet: still closed, waiting.
+  after.watches[1] = Object.assign(watch(2, 411, 'ok', ['kustomization apps'], 80), { merge_sha: sha(9411) });
+  const waiting = await runWith('test', [drillPr(405)], { gate: after, closed: [mergedDrill()] });
+  assert.equal(waiting.result.detail.revert, 'revert-merged');
+  assert.equal(waiting.puts.length, 0);
+  // The watcher resolved it: open, and B merges.
+  after.watches[0].resolved_at = at(95);
+  after.watches[0].resolution = 'pruned';
+  const open = await runWith('test', [drillPr(405)], { gate: after, closed: [mergedDrill()] });
+  assert.equal(merged(open), 405);
 });
 
 // ------------------------------------------------------------ candidates
@@ -474,13 +709,19 @@ const grantsTo = (sql, role) => sql.split('\n').filter((l) => /^\s*GRANT /.test(
 
 test('roles: triage_merge reads watches and its merges, inserts merges, beats through the function; no other write', () => {
   const sql = read('triage/roles.sql');
+  const fns = ['merger_beat(boolean, jsonb)', 'merger_reverts()', 'merger_resolve(bigint)', 'merger_revert(text, integer, text, bigint, integer, text)', 'merger_revert_merged(text, integer, text)'];
+  // Table rights as before P9d; reverts and resolutions only through definer functions.
   assert.deepEqual(grantsTo(sql, 'triage_merge'), [
     'GRANT USAGE ON SCHEMA triage TO triage_merge;',
     'GRANT SELECT ON triage.watches TO triage_merge;',
     'GRANT SELECT, INSERT ON triage.merges TO triage_merge;',
     'GRANT USAGE ON SEQUENCE triage.merges_id_seq TO triage_merge;',
-    'GRANT EXECUTE ON FUNCTION triage.merger_beat(boolean, jsonb) TO triage_merge;',
-  ]);
+  ].concat(fns.map((f) => `GRANT EXECUTE ON FUNCTION triage.${f} TO triage_merge;`)));
+  assert.ok(!grantsTo(sql, 'triage_merge').some((g) => /ON triage\.(reverts|watches)\b/.test(g) && /INSERT|UPDATE/.test(g)), 'no write on watches or reverts');
+  for (const f of fns) {
+    const revoke = sql.indexOf(`REVOKE ALL ON FUNCTION triage.${f} FROM PUBLIC;`);
+    assert.ok(revoke >= 0 && revoke < sql.indexOf(`GRANT EXECUTE ON FUNCTION triage.${f} TO triage_merge;`), `PUBLIC loses ${f} first`);
+  }
   for (const what of ['ALL TABLES IN SCHEMA triage', 'ALL SEQUENCES IN SCHEMA triage', 'ALL FUNCTIONS IN SCHEMA triage', 'SCHEMA triage']) {
     assert.ok(sql.includes(`REVOKE ALL ON ${what} FROM triage_merge;`), what);
   }
@@ -489,14 +730,17 @@ test('roles: triage_merge reads watches and its merges, inserts merges, beats th
   assert.match(sql, /ALTER ROLE triage_merge WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT\n\s+NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'merge_password';/);
   assert.match(sql, /RAISE EXCEPTION 'TRIAGE_MERGE_DB_PASSWORD is missing or too short'/);
   assert.match(sql, /SELECT 'triage role ready' AS status;\n$/);
-  // The workflows' role gets nothing on merges.
-  assert.ok(!grantsTo(sql, 'triage').some((g) => /merges|merger_beat/.test(g)));
+  // The workflows' role reads merges and reverts (the revert path, the alert's
+  // auto_revert), and gets none of the merger's functions.
+  assert.deepEqual(grantsTo(sql, 'triage').filter((g) => /merges|reverts|merger_/.test(g)), ['GRANT SELECT ON triage.merges, triage.reverts TO triage;']);
 });
 
 test('schema: merges is additive, and merger_beat is a definer that upserts only the merger row', () => {
   const schema = read('triage/schema.sql');
   assert.match(schema, /CREATE TABLE IF NOT EXISTS triage\.merges \(/);
   assert.match(schema, /CHECK \(path IN \('class', 'approval', 'test'\)\)/);
+  // P9d widens it by name: drop and re-add, so it runs twice.
+  assert.match(schema, /ALTER TABLE triage\.merges DROP CONSTRAINT IF EXISTS merges_path_check;\nALTER TABLE triage\.merges ADD CONSTRAINT merges_path_check CHECK \(path IN \('class', 'approval', 'test', 'revert'\)\);/);
   const fn = schema.slice(schema.indexOf('CREATE OR REPLACE FUNCTION triage.merger_beat')).split(/\n\$\$;\n/)[0];
   assert.match(fn, /^CREATE OR REPLACE FUNCTION triage\.merger_beat\(ok boolean, detail jsonb\) RETURNS void\nLANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage\n/);
   assert.deepEqual(fn.match(/\b(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE) [\w.]+/g), ['INSERT INTO triage.heartbeat']);

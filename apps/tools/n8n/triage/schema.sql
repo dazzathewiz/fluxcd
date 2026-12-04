@@ -327,3 +327,93 @@ BEGIN
         detail = d;
 END
 $$;
+
+-- Auto-revert (P9d). Additive: a revert leaves these behind, unused, and the
+-- merger falls back to gating on every failed watch.
+-- How a failed or timed-out watch's failure went away. The watcher sets
+-- later-ok (a later watch reports the target ok) and pruned (the object is
+-- gone and its Kustomization applied past the merge); the merger sets
+-- owner-cleared through merger_resolve(). The rollout:* label stays either way.
+ALTER TABLE triage.watches ADD COLUMN IF NOT EXISTS resolved_at timestamptz,
+  ADD COLUMN IF NOT EXISTS resolution text;
+ALTER TABLE triage.watches DROP CONSTRAINT IF EXISTS watches_resolution_check;
+ALTER TABLE triage.watches ADD CONSTRAINT watches_resolution_check
+  CHECK ((resolution IS NULL OR resolution IN ('later-ok', 'pruned', 'owner-cleared'))
+         AND (resolution IS NULL) = (resolved_at IS NULL));
+
+-- The merger merges its own revert PRs on the revert path.
+ALTER TABLE triage.merges DROP CONSTRAINT IF EXISTS merges_path_check;
+ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert'));
+
+-- One row per merge the merger tried to revert: at most one revert per merge,
+-- ever. revert_pr is the PR it opened; error the last failure's short code;
+-- attempts the tries (merge.js stops at two). merged_at and merge_sha_revert
+-- are set when the merger merges the revert. The merger reads and writes it
+-- only through the definer functions below.
+CREATE TABLE IF NOT EXISTS triage.reverts (
+  id               bigserial PRIMARY KEY,
+  repo             text NOT NULL,
+  pr               integer NOT NULL,
+  merge_sha        text NOT NULL,
+  watch_id         bigint,
+  revert_pr        integer,
+  error            text,
+  attempts         integer NOT NULL DEFAULT 0,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  merged_at        timestamptz,
+  merge_sha_revert text,
+  CONSTRAINT reverts_repo_merge_sha_key UNIQUE (repo, merge_sha)
+);
+
+-- The merger's view of reverts, so its role needs no right on the table.
+CREATE OR REPLACE FUNCTION triage.merger_reverts() RETURNS SETOF triage.reverts
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, triage
+AS $$ SELECT * FROM triage.reverts ORDER BY id $$;
+
+-- The owner removed every rollout:* label from a failing watch's PR (merge.js
+-- ownerCleared): records owner-cleared on that watch, and nothing else.
+CREATE OR REPLACE FUNCTION triage.merger_resolve(watch_id bigint) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage
+AS $$
+BEGIN
+  UPDATE triage.watches w SET resolved_at = now(), resolution = 'owner-cleared'
+  WHERE w.id = merger_resolve.watch_id AND w.status IN ('failed', 'timeout') AND w.resolved_at IS NULL;
+  RETURN FOUND;
+END
+$$;
+
+-- One try at a revert: its PR, or its error code. A row that already names a
+-- revert PR never changes, so a merge has at most one.
+CREATE OR REPLACE FUNCTION triage.merger_revert(repo text, pr integer, merge_sha text, watch_id bigint, revert_pr integer, error text)
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage
+AS $$
+BEGIN
+  IF merger_revert.merge_sha !~ '^[0-9a-f]{40}$' OR merger_revert.pr IS NULL
+     OR (merger_revert.revert_pr IS NULL) = (merger_revert.error IS NULL)
+     OR coalesce(merger_revert.error, '') !~ '^[a-z0-9-]{0,64}$' THEN
+    RAISE EXCEPTION 'merger_revert: bad input';
+  END IF;
+  INSERT INTO triage.reverts AS r (repo, pr, merge_sha, watch_id, revert_pr, error, attempts)
+  VALUES (merger_revert.repo, merger_revert.pr, merger_revert.merge_sha, merger_revert.watch_id,
+          merger_revert.revert_pr, merger_revert.error, 1)
+  ON CONFLICT ON CONSTRAINT reverts_repo_merge_sha_key DO UPDATE
+    SET revert_pr = excluded.revert_pr, error = excluded.error, attempts = r.attempts + 1,
+        watch_id = coalesce(r.watch_id, excluded.watch_id)
+    WHERE r.revert_pr IS NULL;
+END
+$$;
+
+-- The merger merged a revert PR: marks its row.
+CREATE OR REPLACE FUNCTION triage.merger_revert_merged(repo text, revert_pr integer, merge_sha text) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage
+AS $$
+BEGIN
+  IF merger_revert_merged.merge_sha !~ '^[0-9a-f]{40}$' THEN
+    RAISE EXCEPTION 'merger_revert_merged: bad input';
+  END IF;
+  UPDATE triage.reverts r SET merged_at = now(), merge_sha_revert = merger_revert_merged.merge_sha
+  WHERE r.repo = merger_revert_merged.repo AND r.revert_pr = merger_revert_merged.revert_pr AND r.merged_at IS NULL;
+  RETURN FOUND;
+END
+$$;

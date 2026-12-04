@@ -1536,6 +1536,8 @@ function selectPRs(lists, seen, config) {
     etags[l.repo] = header(r.headers, 'etag');
     for (const pr of r.body) {
       if (pr.draft) continue;
+      // The merger's revert PRs take the revert path, not R1-R11.
+      if (isRevertPr(pr, config)) continue;
       const key = `${l.repo}#${pr.number}@${pr.head.sha}`;
       if (seenSet.has(key)) continue;
       candidates.push({ repo: l.repo, number: pr.number, head_sha: pr.head.sha, created_at: pr.created_at });
@@ -2592,6 +2594,166 @@ function automergeStatus(pr, triage, labelEvents, config, owner) {
   return out('success', 'approval', 'approval');
 }
 
+// ------------------------------------------------- the revert path
+// A third way to pr-triage/automerge-eligible: the merger App's own revert of
+// one of its merges whose post-merge watch failed with action revert. The poll
+// posts the status (planPublish, ctx.revert); merge.js checks the same things
+// again itself before it merges. Revert PRs get no verdict: R1-R11 don't run.
+const REVERT_MARKER_RE = /<!-- merger-revert: pr=(\d{1,9}) merge=([0-9a-f]{40}) -->/g;
+const FAILED_WATCH_STATUSES = ['failed', 'timeout'];
+Object.assign(AUTOMERGE_DESCRIPTIONS, {
+  revert: 'eligible: exact revert of a failed merger merge',
+  'revert-author': 'not eligible: revert not opened by the merger',
+  'revert-marker': 'not eligible: no single revert marker',
+  'revert-merge': 'not eligible: the reverted merge was not made by the merger',
+  'revert-of-revert': 'not eligible: the reverted PR is itself a revert',
+  'revert-watch': 'not eligible: the reverted merge has no open failure to revert',
+  'revert-diff': 'not eligible: not the exact inverse of the reverted merge',
+});
+
+function revertMarker(pr, mergeSha) {
+  return `<!-- merger-revert: pr=${pr} merge=${mergeSha} -->`;
+}
+
+// The PR and merge SHA the body's marker names, or null: none, or two that
+// disagree.
+function parseRevertMarker(body) {
+  const found = Array.from(new Set(Array.from(String(body || '').matchAll(REVERT_MARKER_RE)).map((m) => `${m[1]}@${m[2]}`)));
+  if (found.length !== 1) return null;
+  const [pr, sha] = found[0].split('@');
+  return { pr: Number(pr), merge_sha: sha };
+}
+
+function mergerLoginOf(config) {
+  return `${config.merger_app_slug}[bot]`;
+}
+
+// Opened by the merger App and carrying a marker: the revert path handles it.
+function isRevertPr(pr, config) {
+  const login = pr && pr.user ? pr.user.login : pr && pr.author;
+  return !!(pr && login === mergerLoginOf(config) && parseRevertMarker(pr.body));
+}
+
+// A patch as hunks. Each hunk keeps its header's ranges and its lines as
+// blocks: a context line, or a change run {minus, plus}. A "\ No newline"
+// line sticks to the line before it.
+function patchHunks(patch) {
+  if (typeof patch !== 'string' || !patch) return null;
+  const hunks = [];
+  let h = null;
+  let run = null;
+  let last = null;
+  for (const line of patch.split('\n')) {
+    const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (m) {
+      h = { old: [Number(m[1]), m[2] === undefined ? 1 : Number(m[2])], new: [Number(m[3]), m[4] === undefined ? 1 : Number(m[4])], blocks: [] };
+      hunks.push(h);
+      run = null;
+      last = null;
+      continue;
+    }
+    if (!h) return null;
+    if (line.startsWith('\\')) {
+      if (!last) return null;
+      last.arr[last.i] += '\n\\';
+      continue;
+    }
+    if (line.startsWith('-') || line.startsWith('+')) {
+      if (!run) { run = { minus: [], plus: [] }; h.blocks.push(run); }
+      const arr = line[0] === '-' ? run.minus : run.plus;
+      arr.push(line.slice(1));
+      last = { arr, i: arr.length - 1 };
+    } else {
+      run = null;
+      const ctx = [line.slice(1)];
+      h.blocks.push({ ctx });
+      last = { arr: ctx, i: 0 };
+    }
+  }
+  return hunks.length ? hunks : null;
+}
+
+const sameLines = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+// b undoes a exactly: the same hunks with old and new swapped, the same
+// context, and every change run's removed and added lines swapped.
+function hunksInverse(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((h, i) => {
+    const g = b[i];
+    if (h.old[0] !== g.new[0] || h.old[1] !== g.new[1] || h.new[0] !== g.old[0] || h.new[1] !== g.old[1]) return false;
+    if (h.blocks.length !== g.blocks.length) return false;
+    return h.blocks.every((x, k) => {
+      const y = g.blocks[k];
+      if (x.ctx) return !!y.ctx && x.ctx[0] === y.ctx[0];
+      return !y.ctx && sameLines(x.minus, y.plus) && sameLines(x.plus, y.minus);
+    });
+  });
+}
+
+const INVERSE_STATUS = { added: 'removed', removed: 'added', modified: 'modified', renamed: 'renamed' };
+
+// The revert PR's files against the merged PR's (both from the PR files API):
+// the same file set, each status and patch inverted. null when exact, else a
+// reason.
+function revertDiffReason(mergedFiles, mergedComplete, revertFiles, revertComplete) {
+  if (!mergedComplete || !revertComplete || !Array.isArray(mergedFiles) || !Array.isArray(revertFiles) || !mergedFiles.length) return 'files-incomplete';
+  if (mergedFiles.length !== revertFiles.length) return 'revert-diff';
+  const byName = new Map(revertFiles.map((f) => [f && f.filename, f]));
+  if (byName.size !== revertFiles.length) return 'revert-diff';
+  for (const f of mergedFiles) {
+    const name = f.status === 'renamed' ? f.previous_filename : f.filename;
+    const g = byName.get(name);
+    if (!g || !INVERSE_STATUS[f.status] || g.status !== INVERSE_STATUS[f.status]) return 'revert-diff';
+    if (f.status === 'renamed' && g.previous_filename !== f.filename) return 'revert-diff';
+    // A pure rename has no patch on either side.
+    if (f.status === 'renamed' && f.patch === undefined && g.patch === undefined) continue;
+    if (!hunksInverse(patchHunks(f.patch), patchHunks(g.patch))) return 'revert-diff';
+  }
+  return null;
+}
+
+// revertPathCheck: is an open PR the merger's exact revert of a failed merger
+// merge?
+//   input.pr      {author, body, labels: [name], files, files_complete}
+//   input.merged  the PR its marker names, read from GitHub: {number,
+//                 merge_commit_sha, merged_by (login), body, files,
+//                 files_complete}, or null when not read
+//   input.merges  the merger's own merges in this repo [{pr, merge_sha, path}]
+//   input.watches this repo's failed or timed-out watches [{pr, merge_sha,
+//                 status, resolved_at, action}]; action is the watcher's
+// Returns {ok: true, marker} or {ok: false, reason, marker}.
+function revertPathCheck(input, config) {
+  const i = input || {};
+  const p = i.pr || {};
+  let marker = null;
+  const no = (reason) => ({ ok: false, reason, marker });
+  const login = mergerLoginOf(config);
+  if (p.author !== login) return no('revert-author');
+  marker = parseRevertMarker(p.body);
+  if (!marker) return no('revert-marker');
+  if ((p.labels || []).includes(config.no_automerge_label)) return no('no-automerge');
+  const same = (x) => x && x.pr === marker.pr && x.merge_sha === marker.merge_sha;
+  const recorded = (i.merges || []).find(same) || null;
+  const m = i.merged;
+  const merged = m && m.number === marker.pr && m.merge_commit_sha === marker.merge_sha ? m : null;
+  if (!recorded && !(merged && merged.merged_by === login)) return no('revert-merge');
+  if (!merged) return no('files-incomplete');
+  if ((recorded && recorded.path === 'revert') || parseRevertMarker(merged.body)) return no('revert-of-revert');
+  const w = (i.watches || []).filter(same).pop();
+  if (!w || !FAILED_WATCH_STATUSES.includes(w.status) || w.resolved_at || w.action !== 'revert') return no('revert-watch');
+  const diff = revertDiffReason(merged.files, merged.files_complete === true, p.files, p.files_complete === true);
+  if (diff) return no(diff);
+  return { ok: true, marker };
+}
+
+// The pr-triage/automerge-eligible status for a revert PR.
+function revertStatus(input, config) {
+  const r = revertPathCheck(input, config);
+  const reason = r.ok ? 'revert' : r.reason;
+  return { state: r.ok ? 'success' : 'failure', description: AUTOMERGE_DESCRIPTIONS[reason], path: r.ok ? 'revert' : null, reason };
+}
+
 // Rules 1-6 for one open PR.
 //   prState     {repo, number, head_sha, state, draft, labels: [name],
 //                repo_labels: [name] | null, since, comments: {stored_id, stored, list}}
@@ -2603,6 +2765,8 @@ function automergeStatus(pr, triage, labelEvents, config, owner) {
 //               r11 is the PR's R11 summary now (r11Summary), or null.
 //               automerge {facts: automergeFacts(...), owner, current_ruleset, head_recorded_at, now},
 //               or absent: no pr-triage/automerge-eligible status is planned.
+//               revert: revertPathCheck's input, for a revert PR (isRevertPr):
+//               the plan is that status alone, with no verdict.
 // Returns {action: publish | skip, outcome, actions: [...], ...}. A skip makes
 // no request; publish lists the writes in the order they run.
 function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) {
@@ -2622,6 +2786,20 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
   if (!ctx.healthy || patterns.list.length === 0 || patterns.invalid > 0) return skip('unhealthy');
   if (p.state && p.state !== 'open') return skip('closed');
   if (p.draft) return skip('draft');
+  // The revert path: the status alone, no verdict, label or comment.
+  if (ctx.revert) {
+    if (config.write_mode === 'labels' && !(/^\d+$/.test(String(ctx.app_id || '')) && /^\d+$/.test(String(ctx.installation_id || '')))) return skip('no-app');
+    const rs = revertStatus(ctx.revert, config);
+    const automerge = { state: rs.state, context: config.automerge_context, description: rs.description };
+    Object.assign(plan, { automerge, revert: rs.reason });
+    if (countMatches(automerge.description, patterns.list)) return skip('redaction-hit', { matched_patterns: 1, automerge: null });
+    const pub = publication || {};
+    if (pub.automerge_state === automerge.state && pub.automerge_description === automerge.description) return skip('up-to-date');
+    return Object.assign(plan, {
+      action: 'publish', outcome: config.write_mode === 'labels' ? 'publishing' : 'planned-only',
+      actions: [Object.assign({ type: 'set_automerge_status', sha: p.head_sha }, automerge)],
+    });
+  }
   if (!verdict || !VERDICTS.includes(verdict.verdict) || !RULESET_RE.test(String(verdict.ruleset || ''))) return skip('no-verdict');
   if (config.write_mode === 'labels' && !(/^\d+$/.test(String(ctx.app_id || '')) && /^\d+$/.test(String(ctx.installation_id || '')))) return skip('no-app');
   const events = pagedItems(labelEvents);
@@ -3124,7 +3302,8 @@ function watchAction(watch) {
 // The Home Assistant alert for one finished watch, or null: none on ok, and one
 // per group, sent by its lowest watch id. A watch that joined an earlier
 // failure's group sends none; one with no group names both PRs.
-function watchAlert(watch, now) {
+// auto_revert: autoRevertExpected (config: the loaded config).
+function watchAlert(watch, now, config) {
   const w = watch || {};
   if (!['failed', 'timeout'].includes(w.status)) return null;
   const cause = preexistingCause(w);
@@ -3136,8 +3315,69 @@ function watchAlert(watch, now) {
     : Array.from(new Set([cause ? cause.pr : null, w.pr])).filter(Number.isInteger).sort((a, b) => a - b);
   return {
     source: 'pr-watch', pr: prs[0], prs, status: w.status, action: watchAction(w),
-    fix_forward: group ? group.some((g) => g.fix_forward === true) : w.fix_forward === true, checked: now,
+    fix_forward: group ? group.some((g) => g.fix_forward === true) : w.fix_forward === true,
+    auto_revert: autoRevertExpected(w, config), checked: now,
   };
+}
+
+// Whether the merger will try to revert this finished watch's merge: merge_mode
+// isn't off, the action is revert, the merger made the merge (w.merger_merge:
+// a triage.merges row; or merged_by is the merger App), and the merge isn't
+// itself a revert (w.is_revert).
+function autoRevertExpected(watch, config) {
+  const w = watch || {};
+  if (!config || !config.merger_app_slug || config.merge_mode === 'off') return false;
+  if (!FAILED_WATCH_STATUSES.includes(w.status) || watchAction(w) !== 'revert' || w.is_revert === true) return false;
+  return w.merger_merge === true || w.merged_by === mergerLoginOf(config);
+}
+
+// resolveWatch: whether a failed or timed-out watch's failure has gone.
+//   watch {merge_sha, status, targets, detail, resolved_at}
+//   obs   {later_ok: [target id], reads: {target id: {statusCode, body}},
+//          compare: {sha: compare API status of merge_sha...sha}}
+//         later_ok: the targets a watch merged later reports ok, with that
+//         watch finished ok.
+// Each failing target (not ok in the detail; every target if there is no
+// detail) must be one of:
+//   later-ok  in later_ok;
+//   pruned    a Deployment, StatefulSet or HelmRelease that now reads 404,
+//             while every Kustomization target of the watch has applied a
+//             revision past the merge (compare says ahead) and isn't
+//             Ready=False.
+// Returns {resolution: later-ok | pruned | null, targets: [{id, by}]}: pruned
+// when any target was pruned. A resolved watch, or one not failed, gives null.
+function resolveWatch(watch, obs) {
+  const w = watch || {};
+  const o = obs || {};
+  const none = { resolution: null, targets: [] };
+  if (!FAILED_WATCH_STATUSES.includes(w.status) || w.resolved_at || !SHA_RE.test(String(w.merge_sha))) return none;
+  const targets = Array.isArray(w.targets) ? w.targets.filter((t) => t && typeof t.id === 'string') : [];
+  const detail = Array.isArray(w.detail) ? w.detail.filter((d) => d && typeof d.id === 'string') : [];
+  const failing = detail.length ? detail.filter((d) => d.state !== 'ok').map((d) => d.id) : targets.map((t) => t.id);
+  if (!failing.length) return none;
+  const laterOk = new Set(Array.isArray(o.later_ok) ? o.later_ok : []);
+  const reads = o.reads || {};
+  const compare = o.compare || {};
+  const kss = targets.filter((t) => t.type === 'kustomization');
+  const pastMerge = kss.length > 0 && kss.every((k) => {
+    const r = reads[k.id];
+    if (!r || r.statusCode !== 200 || !r.body) return false;
+    const ready = conditionOf(r.body, 'Ready');
+    const applied = revisionSha((r.body.status || {}).lastAppliedRevision);
+    return !!ready && ready.status !== 'False' && !!applied && applied !== w.merge_sha && compare[applied] === 'ahead';
+  });
+  const out = [];
+  for (const id of failing) {
+    if (laterOk.has(id)) { out.push({ id, by: 'later-ok' }); continue; }
+    const t = targets.find((x) => x.id === id);
+    const r = reads[id];
+    if (t && ['deployment', 'statefulset', 'helmrelease'].includes(t.type) && r && r.statusCode === 404 && pastMerge) {
+      out.push({ id, by: 'pruned' });
+      continue;
+    }
+    return none;
+  }
+  return { resolution: out.some((x) => x.by === 'pruned') ? 'pruned' : 'later-ok', targets: out };
 }
 
 // Text outside fenced code blocks.
@@ -3287,7 +3527,9 @@ function renderWatchComment(watch, config) {
   } else {
     lines.push('', action === 'fix-forward'
       ? `**Fix forward — no revert.** Source: ${watch.fix_forward_source}.`
-      : '**Revert by hand.** This merge was not made by an automated merger, so nothing reverts it automatically.');
+      : autoRevertExpected(watch, config)
+        ? '**Revert.** The merger made this merge, so it opens a revert PR and merges it once that PR is eligible. Merging stays stopped until the revert rolls out.'
+        : '**Revert by hand.** This merge was not made by an automated merger, so nothing reverts it automatically.');
   }
   lines.push('', '<sub>Written by the PR triage post-merge watcher for this merge commit only. Nothing here reverts anything.</sub>');
   return `${watchMarker(watch.merge_sha, watch.status)}\n${withoutHashRefs(lines.join('\n'))}`;
@@ -3353,6 +3595,8 @@ const RULES_EXPORTS = {
   clusterPath, allowedClusterPath, patchLines, manifestDocs, kustomizationFor, planWatch, watchReads, revisionSha,
   evaluateWatch, failureKeys, groupFailures, preexistingFailures, mergePreexisting, preexistingCause, sharedMembers,
   watchAction, watchAlert, outsideCode, fixForward, decodeBase64Utf8,
+  autoRevertExpected, resolveWatch, FAILED_WATCH_STATUSES,
+  revertMarker, parseRevertMarker, mergerLoginOf, isRevertPr, patchHunks, hunksInverse, revertDiffReason, revertPathCheck, revertStatus,
   watchMarker, renderWatchComment, planWatchPublish,
   R11_MODES, R11_LEVELS, RENDER_STATUSES, RENDER_ERRORS, classifyRender, normaliseRender, appVersionImage, renderErrorCode,
   r11ForRequest, r11Summary, r11Line, r11Cache, checkR11, applyR11, planRenderRequests, r11Results, rawFileUrl, fetchHelmReleaseFiles,

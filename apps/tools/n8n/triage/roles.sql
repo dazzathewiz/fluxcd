@@ -70,6 +70,8 @@ GRANT EXECUTE ON FUNCTION triage.prune_runs() TO triage;
 -- finished renders. The CronJob does the rest.
 GRANT SELECT, INSERT ON triage.render_requests TO triage;
 GRANT SELECT ON triage.renders TO triage;
+-- The revert path and the watcher's alert read the merger's merges and reverts.
+GRANT SELECT ON triage.merges, triage.reverts TO triage;
 GRANT USAGE ON SEQUENCE triage.runs_id_seq, triage.verdicts_id_seq, triage.watches_id_seq, triage.watch_runs_id_seq, triage.render_requests_id_seq TO triage;
 
 -- The triage-render CronJob: claims pending requests (FOR UPDATE needs
@@ -88,8 +90,9 @@ GRANT SELECT, UPDATE ON triage.render_requests TO triage_render;
 GRANT INSERT ON triage.renders TO triage_render;
 
 -- The triage-merge CronJob: reads the watches for its gate, reads and inserts
--- its own merges, and beats through merger_beat(). Nothing else; no UPDATE
--- or DELETE anywhere.
+-- its own merges, and beats through merger_beat(). It reads and writes
+-- reverts, and a watch's owner-cleared resolution, only through the definer
+-- functions: no right on reverts itself. No UPDATE or DELETE anywhere.
 ALTER ROLE triage_merge WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
   NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'merge_password';
 
@@ -98,12 +101,20 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA triage FROM triage_merge;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA triage FROM triage_merge;
 REVOKE ALL ON SCHEMA triage FROM triage_merge;
 REVOKE ALL ON FUNCTION triage.merger_beat(boolean, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION triage.merger_reverts() FROM PUBLIC;
+REVOKE ALL ON FUNCTION triage.merger_resolve(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION triage.merger_revert(text, integer, text, bigint, integer, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION triage.merger_revert_merged(text, integer, text) FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA triage TO triage_merge;
 GRANT SELECT ON triage.watches TO triage_merge;
 GRANT SELECT, INSERT ON triage.merges TO triage_merge;
 GRANT USAGE ON SEQUENCE triage.merges_id_seq TO triage_merge;
 GRANT EXECUTE ON FUNCTION triage.merger_beat(boolean, jsonb) TO triage_merge;
+GRANT EXECUTE ON FUNCTION triage.merger_reverts() TO triage_merge;
+GRANT EXECUTE ON FUNCTION triage.merger_resolve(bigint) TO triage_merge;
+GRANT EXECUTE ON FUNCTION triage.merger_revert(text, integer, text, bigint, integer, text) TO triage_merge;
+GRANT EXECUTE ON FUNCTION triage.merger_revert_merged(text, integer, text) TO triage_merge;
 
 COMMIT;
 

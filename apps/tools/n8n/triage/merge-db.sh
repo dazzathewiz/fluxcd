@@ -1,11 +1,14 @@
 #!/bin/sh
 # The triage-merge CronJob's database steps, as the triage_merge role, on
 # either side of merge.js (triage-merge.yaml):
-#   read    writes $WORK/gate.json: every watch (targets as ids) and the
-#           last week's merges, for merge.js's rails gate.
-#   record  reads $WORK/result.json: inserts its merge, if any, and beats
-#           through triage.merger_beat(). No result, or a failed insert,
-#           beats not-ok.
+#   read    writes $WORK/gate.json: every watch (targets as ids, the
+#           watcher's resolution and action), the last week's merges plus
+#           any a failing watch names, and the reverts, for merge.js's rails
+#           gate and auto-revert.
+#   record  reads $WORK/result.json: inserts its merge, if any; records an
+#           owner-cleared resolution, a revert try and a merged revert
+#           through the definer functions; and beats through
+#           triage.merger_beat(). No result, or a failed write, beats not-ok.
 # Logs a summary line, never a value from the Secret.
 set -eu
 umask 077
@@ -30,11 +33,19 @@ SELECT json_build_object(
   'watches', (SELECT coalesce(json_agg(json_build_object(
       'id', w.id, 'repo', w.repo, 'pr', w.pr, 'merge_sha', w.merge_sha, 'status', w.status,
       'targets', jsonb_path_query_array(w.targets, '$[*].id'),
-      'merged_at', w.merged_at, 'finished_at', w.finished_at) ORDER BY w.merged_at, w.id), '[]'::json)
+      'merged_at', w.merged_at, 'finished_at', w.finished_at,
+      'resolved_at', w.resolved_at, 'resolution', w.resolution,
+      'action', w.planned_actions ->> 'rollout_action') ORDER BY w.merged_at, w.id), '[]'::json)
     FROM triage.watches w),
   'merges', (SELECT coalesce(json_agg(json_build_object(
-      'repo', m.repo, 'pr', m.pr, 'merge_sha', m.merge_sha, 'merged_at', m.merged_at) ORDER BY m.id), '[]'::json)
-    FROM triage.merges m WHERE m.merged_at > now() - interval '7 days'));
+      'repo', m.repo, 'pr', m.pr, 'merge_sha', m.merge_sha, 'merged_at', m.merged_at, 'path', m.path) ORDER BY m.id), '[]'::json)
+    FROM triage.merges m WHERE m.merged_at > now() - interval '7 days'
+      OR EXISTS (SELECT 1 FROM triage.watches w WHERE w.repo = m.repo AND w.merge_sha = m.merge_sha
+                 AND w.status IN ('failed', 'timeout') AND w.resolved_at IS NULL)),
+  'reverts', (SELECT coalesce(json_agg(json_build_object(
+      'repo', r.repo, 'pr', r.pr, 'merge_sha', r.merge_sha, 'watch_id', r.watch_id, 'revert_pr', r.revert_pr,
+      'error', r.error, 'attempts', r.attempts, 'merged_at', r.merged_at) ORDER BY r.id), '[]'::json)
+    FROM triage.merger_reverts() r));
 SQL
   mv "$WORK/gate.json.tmp" "$WORK/gate.json"
   log "merge: gate rows read"
@@ -54,6 +65,15 @@ SELECT m.repo, m.pr, m.head_sha, m.merge_sha, m.path, m.merged_by
 FROM jsonb_to_record(:'result'::jsonb -> 'merge') AS m (repo text, pr integer, head_sha text, merge_sha text, path text, merged_by text)
 WHERE jsonb_typeof(:'result'::jsonb -> 'merge') = 'object'
 ON CONFLICT (repo, merge_sha) DO NOTHING;
+SELECT triage.merger_revert_merged(m.repo, m.pr, m.merge_sha)
+FROM jsonb_to_record(:'result'::jsonb -> 'merge') AS m (repo text, pr integer, merge_sha text, path text)
+WHERE jsonb_typeof(:'result'::jsonb -> 'merge') = 'object' AND m.path = 'revert' \g /dev/null
+SELECT triage.merger_resolve(id::bigint)
+FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(:'result'::jsonb -> 'resolved') = 'array'
+                                    THEN :'result'::jsonb -> 'resolved' ELSE '[]'::jsonb END) AS id \g /dev/null
+SELECT triage.merger_revert(v.repo, v.pr, v.merge_sha, v.watch_id, v.revert_pr, v.error)
+FROM jsonb_to_record(:'result'::jsonb -> 'revert') AS v (repo text, pr integer, merge_sha text, watch_id bigint, revert_pr integer, error text)
+WHERE jsonb_typeof(:'result'::jsonb -> 'revert') = 'object' \g /dev/null
 SELECT triage.merger_beat((:'result'::jsonb ->> 'ok')::boolean IS TRUE, :'result'::jsonb -> 'detail') \g /dev/null
 COMMIT;
 SELECT format('merge: recorded ok=%s, mode %s, gate %s, considered %s, merged %s%s',

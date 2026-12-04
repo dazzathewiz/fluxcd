@@ -416,9 +416,9 @@ test('watchAction and watchAlert: one alert per group, from its lowest id, listi
   const group = [{ id: 7, pr: 300, merge_sha: MERGE, fix_forward: false }, { id: 8, pr: 299, merge_sha: LATER, fix_forward: true }];
   const lead = { id: 7, pr: 300, status: 'failed', fix_forward: false, group };
   assert.equal(rules.watchAction(lead), 'investigate');
-  assert.deepEqual(rules.watchAlert(lead, 'T'), { source: 'pr-watch', pr: 299, prs: [299, 300], status: 'failed', action: 'investigate', fix_forward: true, checked: 'T' });
+  assert.deepEqual(rules.watchAlert(lead, 'T'), { source: 'pr-watch', pr: 299, prs: [299, 300], status: 'failed', action: 'investigate', fix_forward: true, auto_revert: false, checked: 'T' });
   assert.equal(rules.watchAlert(Object.assign({}, lead, { id: 8, pr: 299 }), 'T'), null, 'not the lowest id');
-  assert.deepEqual(rules.watchAlert({ id: 3, pr: 12, status: 'timeout', fix_forward: false, group: null }, 'T'), { source: 'pr-watch', pr: 12, prs: [12], status: 'timeout', action: 'revert', fix_forward: false, checked: 'T' });
+  assert.deepEqual(rules.watchAlert({ id: 3, pr: 12, status: 'timeout', fix_forward: false, group: null }, 'T'), { source: 'pr-watch', pr: 12, prs: [12], status: 'timeout', action: 'revert', fix_forward: false, auto_revert: false, checked: 'T' });
   assert.equal(rules.watchAlert({ id: 3, pr: 12, status: 'failed', fix_forward: true, group: [{ id: 3, pr: 12 }] }, 'T').action, 'fix-forward');
   assert.equal(rules.watchAlert({ id: 3, pr: 12, status: 'ok' }, 'T'), null, 'never on ok');
   assert.deepEqual(rules.WATCH_ACTIONS, ['revert', 'fix-forward', 'investigate']);
@@ -663,7 +663,7 @@ test('watchAction: merge B on a target already failing from A is investigate, na
   const wB = watch({ pr: 401, id: 2, status: 'failed', detail: [ksFail(MERGE)], failure_group: KEY_A, group, preexisting: bPre });
   // A is still attributed although B joined its group; one alert, A's.
   assert.equal(rules.watchAction(wA), 'revert');
-  assert.deepEqual(rules.watchAlert(wA, 'T'), { source: 'pr-watch', pr: 400, prs: [400], status: 'failed', action: 'revert', fix_forward: false, checked: 'T' });
+  assert.deepEqual(rules.watchAlert(wA, 'T'), { source: 'pr-watch', pr: 400, prs: [400], status: 'failed', action: 'revert', fix_forward: false, auto_revert: false, checked: 'T' });
   assert.equal(rules.watchAction(wB), 'investigate');
   assert.equal(rules.watchAlert(wB, 'T'), null, 'the earlier failure alerted');
   const p = pub(wB, reads({ repo_labels: [] }));
@@ -674,7 +674,7 @@ test('watchAction: merge B on a target already failing from A is investigate, na
   assert.ok(!/Revert by hand|Shared failure|#\d/.test(body));
   // No group to join (A failed on no Kustomization revision): B alerts itself, naming both.
   const alone = Object.assign({}, wB, { failure_group: null, group: null, preexisting: [Object.assign({}, bPre[0], { failure_group: null })] });
-  assert.deepEqual(rules.watchAlert(alone, 'T'), { source: 'pr-watch', pr: 400, prs: [400, 401], status: 'failed', action: 'investigate', fix_forward: false, checked: 'T' });
+  assert.deepEqual(rules.watchAlert(alone, 'T'), { source: 'pr-watch', pr: 400, prs: [400, 401], status: 'failed', action: 'investigate', fix_forward: false, auto_revert: false, checked: 'T' });
   // Pre-existing only on a target that rolled out fine: attributed as before.
   assert.equal(rules.watchAction(Object.assign({}, wB, { detail: [KS_OK, hrFail], group: null })), 'revert');
 });
@@ -689,4 +689,70 @@ test('watchAction: fix-forward still wins over investigate on a target already f
   assert.match(p.actions[2].body, /from PR 400 before this merge/);
   assert.match(p.actions[2].body, /\*\*Fix forward — no revert\.\*\* Source: marker in the PR description\./);
   assert.ok(!/Revert by hand/.test(p.actions[2].body));
+});
+
+// ------------------------------------------------------------ resolution
+
+const R293 = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/watch/resolve-293.json'), 'utf8'));
+const obs293 = (over) => Object.assign({ later_ok: ['kustomization apps'], reads: R293.reads, compare: R293.compare }, over || {});
+const withRead = (id, read) => Object.assign({}, R293.reads, { [id]: read });
+
+test('resolveWatch: the #293/#294 shape — the Deployment a revert pruned — resolves pruned', () => {
+  const r = rules.resolveWatch(R293.failed, obs293());
+  assert.deepEqual(r, { resolution: 'pruned', targets: [{ id: 'kustomization apps', by: 'later-ok' }, { id: 'deployment tools/rollout-drill', by: 'pruned' }] });
+  // Without the revert's later ok watch, apps (failed itself) stays unresolved.
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ later_ok: [] })).resolution, null);
+});
+
+test('resolveWatch: a failing Deployment that is still there is unresolved', () => {
+  const still = { statusCode: 200, body: { metadata: { generation: 2 }, spec: { replicas: 1 }, status: { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 0 } } };
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ reads: withRead('deployment tools/rollout-drill', still) })).resolution, null);
+  // Not read at all: unresolved too.
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ reads: { 'kustomization apps': R293.reads['kustomization apps'] } })).resolution, null);
+});
+
+test('resolveWatch: a 404 while the Kustomization is Ready=False is unresolved', () => {
+  const ks = JSON.parse(JSON.stringify(R293.reads['kustomization apps']));
+  ks.body.status.conditions[0] = { type: 'Ready', status: 'False', reason: 'HealthCheckFailed' };
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ reads: withRead('kustomization apps', ks) })).resolution, null);
+});
+
+test('resolveWatch: pruned needs the Kustomization applied past the merge', () => {
+  // Applied at the failed merge itself: the 404 is the merge's own failure, not a prune.
+  const at = JSON.parse(JSON.stringify(R293.reads['kustomization apps']));
+  at.body.status.lastAppliedRevision = `main@sha1:${R293.failed.merge_sha}`;
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ reads: withRead('kustomization apps', at) })).resolution, null);
+  // Not compared yet, or the compare says behind or diverged.
+  for (const compare of [{}, { [R293.applied]: 'behind' }, { [R293.applied]: 'diverged' }, { [R293.applied]: 'identical' }]) {
+    assert.equal(rules.resolveWatch(R293.failed, obs293({ compare })).resolution, null, JSON.stringify(compare));
+  }
+  // A Kustomization target that is itself gone is never pruned.
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ later_ok: ['deployment tools/rollout-drill'], reads: withRead('kustomization apps', { statusCode: 404, body: {} }) })).resolution, null);
+});
+
+test('resolveWatch: every failing target later ok is later-ok; only failed and timeout, unresolved, resolve', () => {
+  const all = ['kustomization apps', 'deployment tools/rollout-drill'];
+  assert.equal(rules.resolveWatch(R293.failed, obs293({ later_ok: all, reads: {} })).resolution, 'later-ok');
+  assert.equal(rules.resolveWatch(Object.assign({}, R293.failed, { status: 'timeout' }), obs293({ later_ok: all })).resolution, 'later-ok');
+  // Targets already ok in the failed watch need nothing.
+  const one = Object.assign({}, R293.failed, { detail: [R293.failed.detail[0], { id: 'deployment tools/rollout-drill', state: 'ok', cond: 'rolled out' }] });
+  assert.equal(rules.resolveWatch(one, obs293({ reads: {} })).resolution, 'later-ok');
+  for (const w of [Object.assign({}, R293.failed, { status: 'ok' }), Object.assign({}, R293.failed, { status: 'pending' }), Object.assign({}, R293.failed, { resolved_at: '2026-12-01T00:00:00Z' })]) {
+    assert.deepEqual(rules.resolveWatch(w, obs293({ later_ok: all })), { resolution: null, targets: [] });
+  }
+});
+
+test('autoRevertExpected: a merger merge with action revert, not itself a revert, while merge_mode is not off', () => {
+  const cfg = (mode) => Object.assign({}, CONFIG, { merge_mode: mode });
+  const w = { id: 3, pr: 12, status: 'failed', fix_forward: false, group: null };
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merged_by: 'dtw-pr-merger[bot]' }), cfg('test')), true);
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merger_merge: true }), cfg('on')), true);
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merger_merge: true }), cfg('off')), false);
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merged_by: 'someone' }), cfg('on')), false, 'a human merge');
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merger_merge: true, fix_forward: true }), cfg('on')), false, 'fix-forward');
+  assert.equal(rules.autoRevertExpected(Object.assign({}, w, { merger_merge: true, is_revert: true }), cfg('on')), false, 'a revert');
+  assert.equal(rules.watchAlert(Object.assign({}, w, { merger_merge: true }), 'T', cfg('test')).auto_revert, true);
+  const body = rules.renderWatchComment(Object.assign({}, w, { merger_merge: true, merge_sha: 'a'.repeat(40), detail: [] }), cfg('test'));
+  assert.match(body, /\*\*Revert\.\*\* The merger made this merge/);
+  assert.ok(!/Revert by hand/.test(body));
 });

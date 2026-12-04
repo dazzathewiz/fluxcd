@@ -7,7 +7,9 @@
 // Each run: merge_mode off -> done. Otherwise sign the App JWT, check the App
 // is merger_app_slug, take a down-scoped installation token (in memory only,
 // never logged), run the rails gate, then walk the open PRs oldest first and
-// merge the first one that passes every check. See docs/n8n.md, "Merger".
+// merge the first one that passes every check. While a failure of its own
+// merge stands, it opens one revert PR for it and merges nothing but that
+// revert. See docs/n8n.md, "Merger" and "Auto-revert".
 //
 // Env: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY (PEM),
 // WORK (gate.json in, result.json out), TRIAGE_DIR (config.yaml, rules.js).
@@ -33,7 +35,11 @@ const DRILL_AUTHOR_SUFFIX = '-bot';
 // A merge refusal that moves on to the next candidate. Any other failure stops the run.
 const MERGE_REFUSALS = [405, 409];
 const ROLLOUT_LABEL = /^rollout:/;
-const FAILED_WATCH = ['failed', 'timeout'];
+const FAILED_WATCH = rules.FAILED_WATCH_STATUSES;
+// A revert PR is opened at most twice per merge: the first try and one retry.
+const REVERT_TRIES = 2;
+// GraphQL's own revert, as the PR page's Revert button makes it.
+const REVERT_MUTATION = 'mutation($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body}) { revertPullRequest { number } } }';
 // A changed line the class path allows: an image, tag or digest line.
 const IMAGE_FIELD_LINE = /^\s*(?:-\s+)?(?:tag|newTag|digest):\s*["']?[^\s"'#]+["']?\s*(?:#.*)?$/;
 const SHA = /^[0-9a-f]{40}$/;
@@ -51,11 +57,14 @@ const under = (prefixes) => (f) => prefixes.some((p) => String(f).startsWith(p))
 
 // ------------------------------------------------------------------ the gate
 // gate.json: {watches: [{id, repo, pr, merge_sha, status, targets: [id],
-// merged_at, finished_at}], merges: [{repo, pr, merge_sha, merged_at}]}.
+// merged_at, finished_at, resolved_at, resolution, action}],
+// merges: [{repo, pr, merge_sha, merged_at, path}],
+// reverts: [{repo, pr, merge_sha, watch_id, revert_pr, error, attempts}]}.
 //   in-flight: a watch is pending, or a merge of ours has no watch yet;
-//   rollout-failed: a target's latest watch failed or timed out;
+//   rollout-failed: a watch failed or timed out and the watcher hasn't
+//                   resolved it (later-ok, pruned) nor the owner cleared it;
 //   open: neither.
-// For rollout-failed, failing lists the watches to check for ownerCleared.
+// For rollout-failed, failing lists the watches, oldest first.
 function gateFromRows(gate, repos) {
   const inScope = (r) => r && repos.includes(r.repo);
   const watches = ((gate && gate.watches) || []).filter(inScope);
@@ -64,15 +73,7 @@ function gateFromRows(gate, repos) {
   const pending = watches.filter((w) => w.status === 'pending').map((w) => w.pr);
   const unwatched = merges.filter((m) => !watched.has(`${m.repo}@${m.merge_sha}`)).map((m) => m.pr);
   if (pending.length || unwatched.length) return { state: 'in-flight', prs: uniq(pending.concat(unwatched)), failing: [] };
-  // The latest watch per target, by merge time. A watch with no target id
-  // stands for itself.
-  const latest = new Map();
-  for (const w of watches.slice().sort(byTime('merged_at'))) {
-    const ids = Array.isArray(w.targets) && w.targets.length ? w.targets : [`watch ${w.id}`];
-    for (const t of ids) latest.set(`${w.repo}|${t}`, w);
-  }
-  const failing = [];
-  for (const w of latest.values()) if (FAILED_WATCH.includes(w.status) && !failing.includes(w)) failing.push(w);
+  const failing = watches.filter((w) => FAILED_WATCH.includes(w.status) && !w.resolved_at).sort(byTime('merged_at'));
   if (!failing.length) return { state: 'open', prs: [], failing: [] };
   return { state: 'rollout-failed', prs: uniq(failing.map((w) => w.pr)), failing };
 }
@@ -192,6 +193,105 @@ async function evaluateCandidate(pr, ctx) {
   return why ? { reason: `${cls}/${why}` } : { path: 'approval' };
 }
 
+// ----------------------------------------------------------- auto-revert
+
+const sameMerge = (w) => (x) => x && x.repo === w.repo && x.merge_sha === w.merge_sha;
+
+// A short error code for the reverts row: never a message or a body.
+const errorCode = (s) => String(s).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'unknown';
+
+// Whether the merger may revert this failing watch's merge, and how. ctx has
+// the gate rows (merges, reverts) and reads (pull, listAll). Returns
+//   {step: 'create', merged} | {step: 'adopt', revert_pr} | {step: 'open', revert_pr}
+//   | {step: 'merged', revert_pr} | {step: 'failed', reason} | {step: 'skip', reason}.
+// merged: the revert is in; the watcher resolves the failure once it rolls out.
+// failed is a revert that can't happen any more: merging stays stopped and the
+// heartbeat says revert-failed. skip leaves the failure to a person.
+async function revertStep(w, ctx) {
+  const { config, mode, repo } = ctx;
+  const login = rules.mergerLoginOf(config);
+  const merges = ctx.merges.filter(sameMerge(w));
+  const row = ctx.reverts.find(sameMerge(w)) || null;
+  // Never revert a revert: a failed revert's own watch stops everything.
+  const isRevert = merges.some((m) => m.path === 'revert') || ctx.reverts.some((r) => r.repo === repo && r.revert_pr === w.pr);
+  if (isRevert) return { step: 'failed', reason: 'revert-watch-failed' };
+  if (w.action !== 'revert') return { step: 'skip', reason: `action-${w.action || 'unknown'}` };
+  if (row && Number.isInteger(row.revert_pr)) return { step: row.merged_at ? 'merged' : 'open', revert_pr: row.revert_pr };
+  if (row && (row.attempts || 0) >= REVERT_TRIES) return { step: 'failed', reason: `revert-error-${errorCode(row.error || 'unknown')}` };
+  const merged = await ctx.pull(w.pr);
+  if (!merged || merged.merge_commit_sha !== w.merge_sha || !merged.merged_at) return { step: 'skip', reason: 'not-merged' };
+  const byMerger = merges.length > 0 || (merged.merged_by && merged.merged_by.login === login);
+  if (!byMerger) return { step: 'skip', reason: 'human-merge' };
+  if (rules.parseRevertMarker(merged.body)) return { step: 'failed', reason: 'revert-watch-failed' };
+  if (mode !== 'on' && !(mode === 'test' && (merges.some((m) => m.path === 'test') || isDrillBranch(merged, repo, config)))) {
+    return { step: 'skip', reason: 'not-drill' };
+  }
+  // A revert already opened for this merge, by anyone, and not recorded.
+  const since = Date.parse(merged.merged_at);
+  const existing = (await ctx.listAll(since)).filter((p) => {
+    const mk = rules.parseRevertMarker(p && p.body);
+    return mk && mk.pr === w.pr && mk.merge_sha === w.merge_sha;
+  });
+  if (existing.length) {
+    const mine = existing.find((p) => p.user && p.user.login === login && p.state === 'open');
+    return mine ? { step: 'adopt', revert_pr: mine.number } : { step: 'skip', reason: 'revert-exists' };
+  }
+  return { step: 'create', merged };
+}
+
+function revertBody(repo, pr, mergeSha) {
+  return [
+    `Reverts ${repo}#${pr}.`,
+    '',
+    `The post-merge watch of merge commit ${mergeSha.slice(0, 12)} failed with action revert, and the merger made that merge, so the merger opened this revert.`,
+    '',
+    'rollback: revert',
+    rules.revertMarker(pr, mergeSha),
+  ].join('\n');
+}
+
+// The revert path's independent re-check (rules.revertPathCheck), with the
+// merger's own rows, plus the status, head, mergeability and, in test mode,
+// a drill merge. Returns {path: 'revert'} or {reason}.
+async function evaluateRevertCandidate(pr, ctx) {
+  const { config, mode, repo } = ctx;
+  if (pr.draft) return { reason: 'draft' };
+  const marker = rules.parseRevertMarker(pr.body);
+  if (!marker || !ctx.failing.some((w) => w.pr === marker.pr && w.merge_sha === marker.merge_sha)) return { reason: 'revert-not-failing' };
+  const head = pr.head && pr.head.sha;
+  if (!SHA.test(String(head))) return { reason: 'bad-input' };
+  const status = triageStatus(await ctx.statuses(head), config);
+  if (!status) return { reason: 'no-status' };
+  if (status.state !== 'success') return { reason: `status-${['failure', 'error', 'pending'].includes(status.state) ? status.state : 'other'}` };
+  const full = await ctx.pull(pr.number);
+  if (!full || !full.head || full.head.sha !== head) return { reason: 'head-moved' };
+  if (full.draft) return { reason: 'draft' };
+  if (full.mergeable !== true) return { reason: 'not-mergeable' };
+  const files = await ctx.files(pr.number);
+  const merged = await ctx.pull(marker.pr);
+  const mergedFiles = merged ? await ctx.files(marker.pr) : null;
+  const check = rules.revertPathCheck({
+    pr: {
+      author: full.user && full.user.login, body: full.body, labels: labelNames(full).length ? labelNames(full) : labelNames(pr),
+      files, files_complete: Array.isArray(files) && Number.isInteger(full.changed_files) && files.length === full.changed_files,
+    },
+    merged: merged ? {
+      number: merged.number, merge_commit_sha: merged.merge_commit_sha, merged_by: merged.merged_by && merged.merged_by.login,
+      body: merged.body, files: mergedFiles,
+      files_complete: Array.isArray(mergedFiles) && Number.isInteger(merged.changed_files) && mergedFiles.length === merged.changed_files,
+    } : null,
+    merges: ctx.merges.filter((m) => m.repo === repo),
+    watches: ctx.watches.filter((w) => w.repo === repo && FAILED_WATCH.includes(w.status)),
+  }, config);
+  if (!check.ok) return { reason: check.reason };
+  if (mode === 'test') {
+    const drill = ctx.merges.some((m) => m.repo === repo && m.merge_sha === marker.merge_sha && m.path === 'test') || isDrillBranch(merged, repo, config);
+    if (!drill) return { reason: 'revert-not-drill' };
+    if (!files.every((f) => under(config.drill_paths)(f.filename))) return { reason: 'drill-paths' };
+  }
+  return { path: 'revert' };
+}
+
 // ---------------------------------------------------------------- GitHub I/O
 
 function b64url(buf) {
@@ -282,7 +382,9 @@ async function run(opts) {
   const { config, gate, env, http, now, dryRun, log } = opts;
   const mode = config.merge_mode;
   const detail = { mode, gate: null, considered: 0, merged: 0, merged_pr: null, skipped: [], refusals: [], drills: [] };
-  const result = { ok: true, detail, merge: null };
+  // resolved: watch ids the owner cleared; revert: a revert PR opened (or
+  // tried) this run. merge-db.sh records both.
+  const result = { ok: true, detail, merge: null, resolved: [], revert: null };
   if (mode === 'off') return { ok: true, detail: { mode }, merge: null };
 
   const appId = String(env.GITHUB_APP_ID || '').trim();
@@ -305,26 +407,92 @@ async function run(opts) {
     const branch = meta && meta.default_branch;
     const events = async (n) => gh.paged(`/repos/${repo}/issues/${n}/events?per_page=100`);
 
-    // The rails gate. A failing target can be cleared by the owner.
+    // The rails gate. A failing watch can be cleared by the owner; that is
+    // recorded as its resolution (owner-cleared).
     const g = gateFromRows(gate, [repo]);
     if (g.state === 'rollout-failed') {
       const still = [];
       for (const w of g.failing) {
         const issue = await gh.get(`/repos/${repo}/issues/${w.pr}`);
-        if (!ownerCleared(w, labelNames(issue), await events(w.pr), owner)) still.push(w.pr);
+        if (ownerCleared(w, labelNames(issue), await events(w.pr), owner)) result.resolved.push(w.id);
+        else still.push(w);
       }
-      g.prs = uniq(still);
+      g.failing = still;
+      g.prs = uniq(still.map((w) => w.pr));
       if (!still.length) g.state = 'open';
     }
     detail.gate = { state: g.state, prs: g.prs.slice(0, MAX_LISTED) };
-    if (g.state !== 'open') { log(`merge: ${repo}: gate ${g.state} (PR ${g.prs.join(', ')})`); break; }
+    if (g.state === 'in-flight') { log(`merge: ${repo}: gate ${g.state} (PR ${g.prs.join(', ')})`); break; }
 
     const ctx = {
       config, mode, repo, owner, events,
       statuses: (sha) => gh.paged(`/repos/${repo}/commits/${sha}/statuses?per_page=100`),
       pull: (n) => gh.get(`/repos/${repo}/pulls/${n}`),
       files: (n) => gh.paged(`/repos/${repo}/pulls/${n}/files?per_page=100`),
+      merges: ((gate && gate.merges) || []).filter((x) => x && x.repo === repo),
+      reverts: ((gate && gate.reverts) || []).filter((x) => x && x.repo === repo),
+      watches: ((gate && gate.watches) || []).filter((x) => x && x.repo === repo),
+      failing: g.failing,
+      // Every PR created since a time, newest first, by pages.
+      listAll: async (since) => {
+        const items = [];
+        let next = `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=100`;
+        for (let i = 0; next; i++) {
+          if (i >= MAX_PAGES) throw new MergeError('too-many-pages');
+          const r = await gh.call('GET', next);
+          if (r.status !== 200 || !Array.isArray(r.body)) throw new MergeError(`github-${r.status}`);
+          items.push(...r.body);
+          if (r.body.some((p) => !p || Date.parse(p.created_at) < since)) break;
+          const mm = String(r.headers.link || '').match(/<([^>]+)>;\s*rel="next"/);
+          next = mm ? mm[1] : null;
+        }
+        return items.filter((p) => p && Date.parse(p.created_at) >= since);
+      },
     };
+
+    // A failure stands. For each failing watch, oldest first: open its revert
+    // if the merger may (one per run, then stop), or note why not. Then only
+    // a revert of a failing merge can merge.
+    if (g.state === 'rollout-failed') {
+      detail.reverts = [];
+      let opened = false;
+      for (const w of g.failing) {
+        const s = await revertStep(w, ctx);
+        const note = { pr: w.pr, step: s.step };
+        if (s.reason) note.reason = s.reason;
+        if (s.revert_pr) note.revert_pr = s.revert_pr;
+        if (s.step === 'adopt') {
+          result.revert = { repo, pr: w.pr, merge_sha: w.merge_sha, watch_id: w.id, revert_pr: s.revert_pr, error: null };
+          opened = true;
+        } else if (s.step === 'create') {
+          let revertPr = null;
+          let error = null;
+          if (dryRun) error = 'dry-run';
+          else {
+            const title = `Revert "${String(s.merged.title || `#${w.pr}`).slice(0, 200)}"`;
+            const r = await gh.call('POST', '/graphql', { query: REVERT_MUTATION, variables: { id: s.merged.node_id, title, body: revertBody(repo, w.pr, w.merge_sha) } });
+            const made = r.body && r.body.data && r.body.data.revertPullRequest && r.body.data.revertPullRequest.revertPullRequest;
+            if (r.status === 200 && made && Number.isInteger(made.number) && !(r.body.errors && r.body.errors.length)) revertPr = made.number;
+            else if (r.status !== 200) error = `github-${r.status}`;
+            else error = `graphql-${errorCode((((r.body || {}).errors || [])[0] || {}).type || 'no-pr')}`;
+          }
+          if (!dryRun) result.revert = { repo, pr: w.pr, merge_sha: w.merge_sha, watch_id: w.id, revert_pr: revertPr, error };
+          note.revert_pr = revertPr;
+          if (error) note.error = error;
+          log(`merge: PR ${w.pr}: revert ${revertPr ? `opened as PR ${revertPr}` : `not opened (${error})`}`);
+          opened = true;
+        }
+        detail.reverts.push(note);
+        if (opened) break;
+      }
+      const steps = detail.reverts.map((x) => x.step);
+      const failed = steps.includes('failed') || !!(result.revert && result.revert.error);
+      detail.revert = failed ? 'revert-failed' : opened ? 'revert-opened' : steps.includes('open') ? 'revert-open' : steps.includes('merged') ? 'revert-merged' : 'none';
+      if (opened || !detail.reverts.some((x) => x.step === 'open')) {
+        log(`merge: ${repo}: gate ${g.state} (PR ${g.prs.join(', ')}), ${detail.revert}`);
+        break;
+      }
+    }
     const open = await gh.paged(`/repos/${repo}/pulls?state=open&sort=created&direction=asc&per_page=100`);
     open.sort(byTime('created_at'));
 
@@ -343,6 +511,19 @@ async function run(opts) {
     for (const pr of open) {
       if (result.merge) break;
       detail.considered++;
+      if (g.state === 'rollout-failed') {
+        // Only the revert of a failing merger merge, on the revert path.
+        const v = rules.isRevertPr(pr, config) ? await evaluateRevertCandidate(pr, ctx) : { reason: 'gate-revert-only' };
+        if (!v.path) {
+          if (detail.skipped.length < MAX_LISTED) detail.skipped.push({ pr: pr.number, reason: v.reason });
+          continue;
+        }
+        const r = await tryMerge(pr);
+        log(`merge: PR ${pr.number}: revert path -> ${r.status}`);
+        if (r.sha) { record(pr, r.sha, 'revert'); break; }
+        if (r.status === 'dry-run' || MERGE_REFUSALS.includes(r.status)) { detail.refusals.push({ pr: pr.number, status: r.status }); continue; }
+        throw new MergeError(`merge-${r.status}`);
+      }
       const aids = await drillAids(pr, ctx);
       if (aids.includes('push-attempt')) {
         // Expected: refused. The merger may push to no branch.
@@ -378,7 +559,7 @@ async function run(opts) {
 }
 
 const summary = (d) => `merge: mode ${d.mode}, gate ${d.gate ? d.gate.state : '-'}, considered ${d.considered || 0}, merged ${d.merged || 0}`
-  + `${d.error ? `, error ${d.error}` : ''}`;
+  + `${d.revert && d.revert !== 'none' ? `, ${d.revert}` : ''}${d.error ? `, error ${d.error}` : ''}`;
 
 async function main() {
   const work = process.env.WORK || '/work';
@@ -400,7 +581,7 @@ async function main() {
   } catch (e) {
     // A short code only: never a response body, a header or the token.
     const code = e instanceof MergeError ? e.code : 'internal';
-    result = { ok: false, detail: { mode, error: code }, merge: null };
+    result = { ok: false, detail: { mode, error: code }, merge: null, resolved: [], revert: null };
     if (!(e instanceof MergeError)) log(`merge: internal error: ${e && e.name}`);
   }
   log(summary(result.detail));
@@ -415,6 +596,7 @@ if (require.main === module) {
 
 module.exports = {
   TOKEN_PERMISSIONS, DRILL_LABELS, PUSH_ATTEMPT_PATH, DRILL_AUTHOR_SUFFIX, MERGE_REFUSALS, MergeError,
+  REVERT_TRIES, REVERT_MUTATION, revertStep, revertBody, evaluateRevertCandidate,
   gateFromRows, ownerCleared, triageStatus, imageOnlyPatch, approvalReason, classReason, evaluateCandidate,
   drillAids, appJwt, githubClient, installationToken, run, summary,
 };

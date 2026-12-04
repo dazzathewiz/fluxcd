@@ -105,7 +105,7 @@ function fakeGithub() {
 // ------------------------------------------------------------ the database
 
 function newDb(configText) {
-  return { config: configText, watches: [], cursor: {}, runs: [], patterns: ['secret-word'], app_id: '4242', installation_id: '77' };
+  return { config: configText, watches: [], cursor: {}, runs: [], merges: [], reverts: [], patterns: ['secret-word'], app_id: '4242', installation_id: '77' };
 }
 
 // Start watch's SQL, for one repo.
@@ -131,7 +131,15 @@ function startWatch(db, now) {
       publishable: publishable.map((w) => ({
         id: w.id, repo: w.repo, pr: w.pr, merge_sha: w.merge_sha, status: w.status, fix_forward: w.fix_forward, fix_forward_source: w.fix_forward_source,
         detail: w.last_detail, alert_status: w.alert_status, alert_attempts: w.alert_attempts, failure_group: w.failure_group || null, preexisting: w.preexisting,
+        merged_by: w.merged_by || null,
+        merger_merge: db.merges.some((m) => m.repo === w.repo && m.merge_sha === w.merge_sha),
+        is_revert: db.merges.some((m) => m.repo === w.repo && m.merge_sha === w.merge_sha && m.path === 'revert') || db.reverts.some((r) => r.repo === w.repo && r.revert_pr === w.pr),
         group: w.failure_group ? groupOf(w).map((g) => ({ id: g.id, pr: g.pr, merge_sha: g.merge_sha, fix_forward: g.fix_forward, preexisting: g.preexisting })) : null,
+      })),
+      resolvable: mine.filter((w) => ['failed', 'timeout'].includes(w.status) && !w.resolved_at).sort((a, b) => a.id - b.id).slice(0, 50).map((w) => ({
+        id: w.id, repo: w.repo, pr: w.pr, merge_sha: w.merge_sha, merged_at: w.merged_at, status: w.status, targets: w.targets, detail: w.last_detail,
+        later_ok: Array.from(new Set([].concat(...mine.filter((l) => l.status === 'ok' && Date.parse(l.merged_at) > Date.parse(w.merged_at))
+          .map((l) => (Array.isArray(l.last_detail) ? l.last_detail : []).filter((d) => d.state === 'ok').map((d) => d.id))))),
       })),
       patterns: db.patterns, app_id: db.app_id, installation_id: db.installation_id,
     },
@@ -227,7 +235,9 @@ function runWatchAt(opts) {
     out.Watch = h.code(node('Watch'), out, out['Publish reads'], 0);
     summary = out.Watch[0].json;
     assert.equal(summary.kind, 'run');
-    assert.deepEqual(next('Watch'), ['New watches only', 'Checks only', 'Plans only', 'Alerts only', 'Run summary only']);
+    assert.deepEqual(next('Watch'), ['New watches only', 'Checks only', 'Plans only', 'Alerts only', 'Resolutions only', 'Run summary only']);
+    const wys = next('Watch').map((b) => node(b).position[1]);
+    assert.deepEqual(wys.slice().sort((a, b) => a - b), wys, 'Watch branches top to bottom: the run summary last');
     const of = (kind) => out.Watch.filter((i) => i.json.kind === kind);
     for (const it of of('insert')) {
       const [repo, pr, msha, mergedAt, mergedBy, targets, notes, status, ff, ffs, detail, pre] = h.param(node('Insert watch').parameters.options.queryReplacement, h.scope(out, it.json, 0));
@@ -276,6 +286,15 @@ function runWatchAt(opts) {
         const w = db.watches.find((x) => x.id === wid);
         Object.assign(w, { alert_status: status || null, alert_attempts: w.alert_attempts + 1 });
       }
+    }
+  }
+  // Resolve watch
+  if (out.Watch) {
+    assert.deepEqual(next('Resolutions only'), ['Resolve watch']);
+    for (const it of out.Watch.filter((i) => i.json.kind === 'resolve')) {
+      const [wid, resolution] = h.param(node('Resolve watch').parameters.options.queryReplacement, h.scope(out, it.json, 0));
+      const w = db.watches.find((x) => x.id === wid);
+      if (w && ['failed', 'timeout'].includes(w.status) && !w.resolved_at && ['later-ok', 'pruned'].includes(resolution)) Object.assign(w, { resolved_at: iso(now), resolution });
     }
   }
   // Finish run
@@ -420,7 +439,7 @@ test('labels: a HelmRelease failing twice is failed: rollout:revert, one comment
   assert.match(posted[0].body, /`helmrelease flux-system\/reflector`: Ready=False \(UpgradeFailed\)/);
   assert.ok(!posted[0].body.includes('secret details'), 'no cluster message text');
   assert.match(posted[0].body, /Revert by hand/);
-  assert.deepEqual(r.alerts, [{ source: 'pr-watch', pr: 276, prs: [276], status: 'failed', action: 'revert', fix_forward: false, checked: r.alerts[0].checked }]);
+  assert.deepEqual(r.alerts, [{ source: 'pr-watch', pr: 276, prs: [276], status: 'failed', action: 'revert', fix_forward: false, auto_revert: false, checked: r.alerts[0].checked }]);
   assert.equal(db.watches[0].failure_group, null, 'its own target: no group');
   assert.equal(db.watches[0].alert_status, 200);
   // The next run: no second comment, no second alert.
@@ -489,13 +508,16 @@ test('labels: two merges failing on one Kustomization revision are both rollout:
     assert.ok(!/Revert by hand/.test(body) && !body.includes('details here'));
   }
   assert.ok(!gh.st.labels.includes('rollout:revert'), 'no attributed label created');
-  assert.deepEqual(r.alerts, [{ source: 'pr-watch', pr: 300, prs: [300, 301], status: 'failed', action: 'investigate', fix_forward: false, checked: r.alerts[0].checked }]);
+  assert.deepEqual(r.alerts, [{ source: 'pr-watch', pr: 300, prs: [300, 301], status: 'failed', action: 'investigate', fix_forward: false, auto_revert: false, checked: r.alerts[0].checked }]);
   assert.deepEqual(db.watches.map((w) => [w.alert_attempts, w.alert_status]), [[1, 200], [0, null]]);
   // Nothing more: no second alert from the other member, no second comment.
   const r2 = runWatch({ db, gh, now: T0 + 20 * 60000, cluster });
   assert.deepEqual(r2.alerts, []);
   assert.equal(Object.values(gh.st.comments).length, 2);
-  assert.equal(r2.summary.kind, 'work', 'idle: nothing left to publish');
+  // Nothing left to publish; the run still re-checks the two unresolved failures.
+  assert.equal(r2.summary.kind, 'run');
+  assert.equal(r2.summary.resolved, 0, 'the Kustomization still fails: nothing resolves');
+  assert.equal(r2.out.Watch.filter((i) => ['plan', 'alert', 'resolve'].includes(i.json.kind)).length, 0);
 });
 
 test('labels: one merge failing on its own HelmRelease beside a fine one: only the first is labelled', () => {
@@ -691,4 +713,96 @@ test('pre-existing: once A is reverted and apps is ok, a new merge C that fails 
   assert.deepEqual(gh.st.prs[314].labels, ['triage:human', 'rollout:revert']);
   assert.ok(!/already failing/i.test(commentOf(gh, 314)));
   assert.deepEqual(r.alerts.map((a) => [a.pr, a.prs, a.action]), [[314, [314], 'revert']]);
+});
+
+// ------------------------------------------------------------ resolution and auto-revert
+
+const RESOLVE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/watch/resolve-293.json'), 'utf8'));
+
+// The #293 failed row as it stands today: labelled, commented, alerted.
+function seed293(db) {
+  const f = RESOLVE.failed;
+  db.watches.push({
+    id: 1, repo: REPO, pr: f.pr, merge_sha: f.merge_sha, merged_at: iso(T0 - 2 * 3600000), merged_by: null, targets: f.targets, notes: [],
+    status: 'failed', fix_forward: false, fix_forward_source: null, fail_streak: {}, last_detail: f.detail, preexisting: [],
+    planned_actions: { mode: 'labels', rollout_action: 'revert' }, published: true, publish_outcome: 'published', run_id: 1,
+    alert_status: 200, alert_attempts: 1, created_at: iso(T0 - 2 * 3600000), finished_at: iso(T0 - 90 * 60000),
+  });
+  // Its revert (#294) went ok on apps; nothing covers the Deployment.
+  const v = RESOLVE.revert;
+  db.watches.push({
+    id: 2, repo: REPO, pr: v.pr, merge_sha: v.merge_sha, merged_at: iso(T0 - 100 * 60000), merged_by: null, targets: v.targets, notes: [],
+    status: 'ok', fix_forward: false, fix_forward_source: null, fail_streak: {}, last_detail: v.detail, preexisting: [],
+    planned_actions: { mode: 'labels' }, published: true, publish_outcome: 'up-to-date', run_id: 1,
+    alert_status: null, alert_attempts: 0, created_at: iso(T0 - 100 * 60000), finished_at: iso(T0 - 90 * 60000),
+  });
+}
+const readsOf = (over) => (p) => {
+  if (p.endsWith('/kustomizations/apps')) return (over && over.ks) || RESOLVE.reads['kustomization apps'];
+  if (p.endsWith('/deployments/rollout-drill')) return (over && over.deploy) || RESOLVE.reads['deployment tools/rollout-drill'];
+  return { statusCode: 404, body: {} };
+};
+
+test('resolution: the #293 shape (Deployment pruned by its revert) resolves pruned, with no GitHub writes and the label kept', () => {
+  const db = newDb(LABELS_TEXT);
+  const gh = fakeGithub();
+  seed293(db);
+  gh.st.compare[`${RESOLVE.failed.merge_sha}...${RESOLVE.applied}`] = 'ahead';
+  const r = runWatch({ db, gh, now: T0, cluster: readsOf() });
+  assert.equal(r.out.Work[0].json.busy, true, 'an unresolved failure keeps the watcher reading');
+  assert.ok(r.clusterLog.some((u) => u.endsWith('/deployments/rollout-drill')), 'the failing target is re-read through the allowlist');
+  assert.deepEqual([db.watches[0].status, db.watches[0].resolution], ['failed', 'pruned']);
+  assert.deepEqual(writes(gh), []);
+  assert.deepEqual(r.alerts, []);
+  // Resolved: the next run no longer reads it.
+  const before = gh.st.requests.length;
+  const r2 = runWatch({ db, gh, now: T0 + 5 * 60000, cluster: readsOf() });
+  assert.equal(r2.summary.busy, false);
+  assert.equal(gh.st.requests.length - before, 1);
+});
+
+test('resolution: a still-present Deployment, Ready=False, or a revision not past the merge stays unresolved', () => {
+  const failing = { statusCode: 200, body: { metadata: { generation: 2 }, status: { observedGeneration: 2, conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded' }] } } };
+  const notReady = JSON.parse(JSON.stringify(RESOLVE.reads['kustomization apps']));
+  notReady.body.status.conditions[0] = { type: 'Ready', status: 'False', reason: 'HealthCheckFailed' };
+  for (const [name, over, cmp] of [['present', { deploy: failing }, 'ahead'], ['Ready=False', { ks: notReady }, 'ahead'], ['behind', {}, 'behind']]) {
+    const db = newDb(LABELS_TEXT);
+    const gh = fakeGithub();
+    seed293(db);
+    gh.st.compare[`${RESOLVE.failed.merge_sha}...${RESOLVE.applied}`] = cmp;
+    runWatch({ db, gh, now: T0, cluster: readsOf(over) });
+    assert.equal(db.watches[0].resolved_at, undefined, name);
+    assert.deepEqual(writes(gh), [], name);
+  }
+});
+
+test('resolution: a later ok watch covering the failing target resolves it later-ok', () => {
+  const db = newDb(LABELS_TEXT);
+  const gh = fakeGithub();
+  aFails(db, gh);
+  n8nMerge(gh, 313, sha('5'), T0 + 11 * 60000);
+  const okAtRevert = (p) => (p.endsWith('/kustomizations/apps') ? ksApps(sha('5')) : { statusCode: 404, body: {} });
+  runWatch({ db, gh, now: T0 + 15 * 60000, cluster: okAtRevert });
+  assert.equal(db.watches[0].resolved_at, undefined, 'not while the later watch is pending');
+  runWatch({ db, gh, now: T0 + 20 * 60000, cluster: okAtRevert });
+  assert.deepEqual(db.watches.map((w) => [w.pr, w.status]), [[310, 'failed'], [313, 'ok']]);
+  runWatch({ db, gh, now: T0 + 25 * 60000, cluster: okAtRevert });
+  assert.equal(db.watches[0].resolution, 'later-ok');
+  assert.deepEqual(gh.st.prs[310].labels, ['triage:human', 'rollout:revert'], 'the label stays as the record');
+});
+
+test('auto-revert: a merger merge failing with action revert alerts auto_revert: true and says so in the comment', () => {
+  const db = newDb(LABELS_TEXT);
+  const gh = fakeGithub();
+  n8nMerge(gh, 310, sha('3'), T0 - 4 * 60000, { merged_by: `${rules.mergerLoginOf(rules.loadConfig(LABELS_TEXT)).replace(/\[bot\]$/, '')}[bot]` });
+  runWatch({ db, gh, now: T0 });
+  const cluster = (p) => (p.endsWith('/kustomizations/apps') ? ksFailing(sha('3')) : { statusCode: 404, body: {} });
+  runWatch({ db, gh, now: T0 + 5 * 60000, cluster });
+  runWatch({ db, gh, now: T0 + 10 * 60000, cluster });
+  const r = runWatch({ db, gh, now: T0 + 15 * 60000, cluster });
+  assert.deepEqual(r.alerts.map((a) => [a.pr, a.action, a.auto_revert]), [[310, 'revert', true]]);
+  const body = commentOf(gh, 310);
+  assert.match(body, /The merger made this merge, so it opens a revert PR/);
+  assert.ok(!/Revert by hand/.test(body));
+  assert.equal(db.watches[0].resolved_at, undefined, 'apps Ready=False at the merge: not resolved');
 });
