@@ -249,7 +249,7 @@ fix_forward_packages: [inventree/inventree]
 
 # The triage-merge CronJob. off: merges nothing; test: only the bot's drill
 # PRs; on: PRs eligible on the class or approval path. Quoted like write_mode.
-merge_mode: "test"
+merge_mode: "on"
 # The GitHub App that merges. Its key is in the CronJob's Secret only.
 merger_app_slug: dtw-pr-merger
 # test mode: the drill PR's branch prefix, and the only paths it may change.

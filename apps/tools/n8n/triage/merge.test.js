@@ -640,9 +640,9 @@ test('paging follows next links on the API host only', async () => {
 
 // ------------------------------------------------------ config
 
-test('config: merge_mode is off, test or on, quoted, and test as shipped', () => {
-  assert.match(CONFIG_TEXT, /^merge_mode: "test"$/m);
-  assert.equal(rules.loadConfig(CONFIG_TEXT).merge_mode, 'test');
+test('config: merge_mode is off, test or on, quoted, and on as shipped', () => {
+  assert.match(CONFIG_TEXT, /^merge_mode: "on"$/m);
+  assert.equal(rules.loadConfig(CONFIG_TEXT).merge_mode, 'on');
   for (const mode of ['off', 'test', 'on']) assert.equal(configFor(mode).merge_mode, mode);
   assert.throws(() => configFor('yes'), /merge_mode/);
   assert.equal(rules.loadConfig(CONFIG_TEXT.replace(/^merge_mode: .*\n/m, '')).merge_mode, 'off', 'missing is off');
