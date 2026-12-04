@@ -596,7 +596,7 @@ commit.
 
 A second commit status the App sets on each head SHA, from the run after that
 SHA's verdict is first published. Nothing is posted while a head SHA is
-untriaged (except on the revert path, below). It's `success` on one of three
+untriaged (except on the revert path, below). It's `success` on one of four
 paths and `failure` otherwise, with the first reason that failed as a fixed
 description:
 
@@ -604,6 +604,7 @@ description:
   with no human override. Every change is a container image update (digest,
   patch or minor; not a Helm chart), every changed file is under
   `automerge_paths`, and the author is in `renovate_logins`.
+- **Package:** see [Package path](#package-path) below.
 - **Approval:** `merge` or `merge-watched` is on the PR, and its last `labeled`
   event is by the repository owner (read from the repo API on each run, never
   from config). That event must be later than the time n8n first recorded the
@@ -626,7 +627,41 @@ description:
   A revert PR gets no verdict, label or comment: R1–R11 are skipped for it and
   only this status is posted. The description is generic and names no PR.
 
-`no-automerge` (`no_automerge_label`) on a PR makes it `failure` on both paths.
+##### Package path
+
+`automerge_packages` in `config.yaml` lists updates that may merge outside
+`automerge_paths`. Each entry names one package, its datasource, the update
+types allowed (`digest`, `patch` or `minor`; never `major`, which the config
+load rejects) and the exact files the PR may change. Today it holds one: the
+`tailscale-operator` chart, `minor` and `patch`, in
+`infrastructure/tailscale/helmrelease.yaml`. A failure there affects only remote
+access, the post-merge watch covers the rollout, and auto-revert undoes it.
+
+`success` (`eligible: allowed package update`) when all of these hold:
+
+- the author is in `renovate_logins`, and there's no `no-automerge`;
+- the PR is exactly one version change: one changed line, of a package and
+  datasource an entry names, and the Renovate table has one row for that
+  package with the same update type;
+- that update type is in the entry's `update_types`;
+- every changed file, old paths included, is in the entry's `files`, modified in
+  place;
+- the verdict was triaged under the current ruleset and isn't `blocked`, and the
+  PR isn't a draft;
+- R11 has finished for the head SHA: rendered at any level, deep-review
+  included, or not run because the render failed. While R11 is pending,
+  **nothing is posted**, as for an untriaged SHA. So the R11 line is on the PR
+  before it can merge.
+
+The verdict is otherwise ignored. A `review` or `deep-review` verdict, from R11
+or anything else, doesn't hold the merge back.
+
+**Accepted risk:** the operator has cluster-wide write on Services, Ingresses
+and ValidatingAdmissionPolicies, and with no release age and no human look a
+bad or compromised chart release gets those rights. This is accepted, as is
+the decision to set no release age.
+
+`no-automerge` (`no_automerge_label`) on a PR makes it `failure` on every path.
 It's a person's label: the App never adds or removes it, and it isn't an
 override. A new head SHA clears the approval, because the App removes the outcome
 labels when it triages the new commit.
@@ -1139,7 +1174,7 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
   `drill_branch_prefix` in this repo (not a fork), the author is the repo's bot
   account (the owner's login plus `-bot`), and every changed file, old path
   included, is under `drill_paths`. The approval path below must hold as well.
-- **`on`** (shipped): merges PRs that pass the class or approval path.
+- **`on`** (shipped): merges PRs that pass the class, package or approval path.
 
 ### Each run
 
@@ -1172,6 +1207,12 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
    - **class** (`on`): a `renovate_logins` author, every file under
      `automerge_paths` and modified in place, and every changed line in each
      patch an `image:`, `tag:`, `newTag:` or `digest:` line;
+   - **package** (`on`): re-derived from the PR body and files read here, the
+     same shape as the [package path](#package-path): one `automerge_packages`
+     entry's package, an allowed update type, only that entry's files. On top
+     of that, exactly one file, modified in place, whose patch changes one
+     line, a `version:` line. No `triage:blocked`. R11 isn't read again: the
+     triage App's `success` on the head SHA is the proof it finished;
    - **approval** (`on`, or `test` with the drill filter): `merge` or
      `merge-watched` is on the PR and its last `labeled` event is by the owner,
      no `triage:blocked`, and no file under `approval_excluded_paths`.
@@ -1248,8 +1289,10 @@ DEFINER` with a pinned `search_path`, and `PUBLIC` can't execute it:
 - `merger_resolve` sets `owner-cleared` on an unresolved failed watch only.
 
 `triage.merges` has one row per merge: repo, PR, head SHA, merge SHA, path
-(`class`, `approval`, `test` or `revert`), when, and `merged_by`, the merger
-App's login. The workflows' `triage` role can read `triage.merges` and
+(`class`, `package`, `approval`, `test` or `revert`), when, and `merged_by`,
+the merger App's login. Once a `package` row exists, a schema without
+`package` in the check fails the `triage-schema` initContainer, so a revert of
+the package path is fixed forward on that line. The workflows' `triage` role can read `triage.merges` and
 `triage.reverts`, for the revert path and the alert's `auto_revert`.
 
 ### Kill switches

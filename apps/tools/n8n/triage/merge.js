@@ -157,6 +157,28 @@ function classReason(pr, files, config) {
   return null;
 }
 
+// A changed line the package path allows: a chart version line.
+const VERSION_FIELD_LINE = /^\s*version:\s*["']?v?[0-9][0-9A-Za-z.+_-]*["']?\s*(?:#.*)?$/;
+
+// The package path: one automerge_packages entry, re-derived from the PR body
+// and files read here (rules.packagePathReason), and, on top of that, one
+// file modified in place whose patch changes exactly one line, a version line.
+// {entry, reason}: entry null when no entry applies.
+function packageReason(full, files, labels, config) {
+  const facts = rules.automergeFacts(full, files, config);
+  facts.labels = labels;
+  const r = rules.packagePathReason(facts, config);
+  if (!r.entry || r.reason) return r;
+  if (labels.includes(config.verdict_labels.blocked)) return { entry: r.entry, reason: 'blocked' };
+  const ok = files.length === 1 && files[0].status === 'modified' && typeof files[0].patch === 'string' && (() => {
+    const lines = files[0].patch.split('\n');
+    const minus = lines.filter((l) => l.startsWith('-')).map((l) => l.slice(1));
+    const plus = lines.filter((l) => l.startsWith('+')).map((l) => l.slice(1));
+    return minus.length === 1 && plus.length === 1 && VERSION_FIELD_LINE.test(minus[0]) && VERSION_FIELD_LINE.test(plus[0]);
+  })();
+  return { entry: r.entry, reason: ok ? null : 'package-diff' };
+}
+
 // Every check, independently of the status's own reasoning. pr is the list
 // item; ctx carries lazy reads (pull, statuses, files, events). Returns
 // {path} to merge, or {reason} to skip.
@@ -189,8 +211,10 @@ async function evaluateCandidate(pr, ctx) {
   }
   const cls = classReason(full, files, config);
   if (!cls) return { path: 'class' };
+  const pkg = packageReason(full, files, labels, config);
+  if (pkg.entry && !pkg.reason) return { path: 'package' };
   const why = approvalReason(labels, await ctx.events(pr.number), files, config, owner);
-  return why ? { reason: `${cls}/${why}` } : { path: 'approval' };
+  return why ? { reason: pkg.entry ? `${cls}/${pkg.reason}/${why}` : `${cls}/${why}` } : { path: 'approval' };
 }
 
 // ----------------------------------------------------------- auto-revert
@@ -597,6 +621,6 @@ if (require.main === module) {
 module.exports = {
   TOKEN_PERMISSIONS, DRILL_LABELS, PUSH_ATTEMPT_PATH, DRILL_AUTHOR_SUFFIX, MERGE_REFUSALS, MergeError,
   REVERT_TRIES, REVERT_MUTATION, revertStep, revertBody, evaluateRevertCandidate,
-  gateFromRows, ownerCleared, triageStatus, imageOnlyPatch, approvalReason, classReason, evaluateCandidate,
+  gateFromRows, ownerCleared, triageStatus, imageOnlyPatch, approvalReason, classReason, packageReason, evaluateCandidate,
   drillAids, appJwt, githubClient, installationToken, run, summary,
 };
