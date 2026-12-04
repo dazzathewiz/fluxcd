@@ -73,6 +73,18 @@ GRANT SELECT ON triage.renders TO triage;
 -- The revert path and the watcher's alert read the merger's merges and reverts.
 GRANT SELECT ON triage.merges, triage.reverts TO triage;
 GRANT USAGE ON SEQUENCE triage.runs_id_seq, triage.verdicts_id_seq, triage.watches_id_seq, triage.watch_runs_id_seq, triage.render_requests_id_seq TO triage;
+-- Local-model review: the poll reads results awaiting an outcome and the
+-- heartbeat counts jobs; TriageModelHook reads the job a result answers. Every
+-- write goes through the definer functions, so no INSERT, UPDATE or sequence.
+GRANT SELECT ON triage.model_jobs, triage.model_results TO triage;
+REVOKE ALL ON FUNCTION triage.model_claim(text, integer, integer, integer) FROM PUBLIC, triage;
+REVOKE ALL ON FUNCTION triage.model_heartbeat(text, integer) FROM PUBLIC, triage;
+REVOKE ALL ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text) FROM PUBLIC, triage;
+REVOKE ALL ON FUNCTION triage.model_queue_sync(jsonb, integer) FROM PUBLIC, triage;
+GRANT EXECUTE ON FUNCTION triage.model_claim(text, integer, integer, integer) TO triage;
+GRANT EXECUTE ON FUNCTION triage.model_heartbeat(text, integer) TO triage;
+GRANT EXECUTE ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text) TO triage;
+GRANT EXECUTE ON FUNCTION triage.model_queue_sync(jsonb, integer) TO triage;
 
 -- The triage-render CronJob: claims pending requests (FOR UPDATE needs
 -- UPDATE), records the outcome and inserts the two renders. renders has no

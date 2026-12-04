@@ -162,6 +162,8 @@ const CONFIG_KEYS = [
   'r11_mode', 'drift_ignore',
   'automerge_context', 'automerge_paths', 'approval_excluded_paths', 'no_automerge_label', 'automerge_packages',
   'merge_mode', 'merger_app_slug', 'drill_branch_prefix', 'drill_paths',
+  'model_mode', 'model_merge_min_confidence', 'model_allowed', 'model_max_attempts', 'model_lease_min', 'model_claim_max',
+  'model_diff_max', 'model_body_max',
 ];
 const UPDATE_TYPES = ['digest', 'pin', 'patch', 'minor', 'major'];
 // clusters/ and gotk-components always go to deep-review, and apps/ needs no override.
@@ -289,7 +291,7 @@ function loadConfig(text) {
     helm_index: helmIndex,
     r11_mode: r11Mode,
     drift_ignore: loadDriftIgnore(cfg.drift_ignore),
-  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg));
+  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg), loadModel(cfg));
 }
 
 // The triage-merge CronJob (merge.js). off: no merges; test: only the bot's
@@ -3671,6 +3673,231 @@ function planWatchPublish(watch, reads, ctx) {
   return Object.assign(plan, { action: 'publish', outcome: ctx.mode === 'labels' ? 'publishing' : 'planned-only', actions });
 }
 
+// ------------------------------------------- local-model review queue
+
+// A local model on the laptop reviews the Renovate PRs the rules leave at
+// review. The poll queues one job per head SHA and payload; the laptop claims
+// jobs over the TriageModelHook webhooks and posts a result, which is checked
+// against the payload it was sent. off: nothing is queued and a claim returns
+// no jobs. shadow: results and the outcome a model path would take go to the
+// database only, with no GitHub write. on: not built yet.
+const MODEL_MODES = ['off', 'shadow', 'on'];
+const MODEL_VERDICTS = ['low', 'review', 'block'];
+const MODEL_OUTCOMES = ['merge', 'escalate'];
+const MODEL_REJECTS = ['bad-lease', 'superseded', 'stale-head', 'model-not-allowed', 'bad-schema', 'evidence-not-found'];
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const MODEL_DIGEST = /^[0-9a-f]{64}$/;
+const MODEL_REASON_CODE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MODEL_BODY_KEYS = ['job_id', 'lease_token', 'head_sha', 'model', 'model_digest', 'verdict', 'confidence', 'reasons', 'summary'];
+// The payload's fixed heading for the PR body, as the benchmark packets have it.
+const MODEL_BODY_HEADING = 'PR BODY (release notes, truncated):';
+const MODEL_EVIDENCE_MIN = 12;
+const MODEL_EVIDENCE_MAX = 2000;
+const MODEL_SUMMARY_MAX = 600;
+
+function loadModel(cfg) {
+  const mode = cfg.model_mode === undefined ? 'off' : cfg.model_mode;
+  if (mode === 'on') throw new Error('config: model_mode on is not built yet; use off or shadow');
+  if (!MODEL_MODES.includes(mode)) throw new Error(`config: model_mode must be one of ${MODEL_MODES.join(', ')}`);
+  const int = (key, def, min, max) => {
+    const v = cfg[key] === undefined ? def : cfg[key];
+    if (!Number.isInteger(v) || v < min || v > max) throw new Error(`config: ${key} must be an integer from ${min} to ${max}`);
+    return v;
+  };
+  // The config parser has no floats: 0.75 arrives as text.
+  const raw = cfg.model_merge_min_confidence === undefined ? 0.75 : cfg.model_merge_min_confidence;
+  const conf = typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : raw;
+  if (typeof conf !== 'number' || !(conf > 0 && conf <= 1)) throw new Error('config: model_merge_min_confidence must be a number in (0, 1]');
+  const allowed = asList(cfg.model_allowed).map((m, i) => {
+    const where = `model_allowed[${i}]`;
+    checkKeys(where, m, ['name', 'digest']);
+    if (typeof m.name !== 'string' || !MODEL_NAME.test(m.name)) throw new Error(`config: ${where} name must be a model name`);
+    if (typeof m.digest !== 'string' || !MODEL_DIGEST.test(m.digest)) throw new Error(`config: ${where} digest must be 64 lowercase hex characters`);
+    return { name: m.name, digest: m.digest };
+  });
+  if (mode !== 'off' && allowed.length === 0) throw new Error('config: model_allowed must list a model unless model_mode is off');
+  return {
+    model_mode: mode,
+    model_merge_min_confidence: conf,
+    model_allowed: allowed,
+    model_max_attempts: int('model_max_attempts', 3, 1, 10),
+    model_lease_min: int('model_lease_min', 30, 1, 240),
+    model_claim_max: int('model_claim_max', 3, 1, 10),
+    model_diff_max: int('model_diff_max', 6000, 1, 100000),
+    model_body_max: int('model_body_max', 12000, 1, 100000),
+  };
+}
+
+// The first n code points of s (the benchmark cuts Python strings, which
+// count code points), and whether anything was cut.
+function codePointSlice(s, n) {
+  let i = 0;
+  let count = 0;
+  while (i < s.length && count < n) {
+    const c = s.charCodeAt(i);
+    const d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+    i += c >= 0xd800 && c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff ? 2 : 1;
+    count++;
+  }
+  return { text: s.slice(0, i), cut: i < s.length };
+}
+
+// Renovate's update table. R1 owns the version facts, so the table is not
+// quotable evidence. The first table only, as the benchmark's
+// strip_renovate_table does. [^\n] stands in for Python's . (which matches \r).
+const MODEL_TABLE = /This PR contains the following updates:\s*\n(?:[ \t]*\|[^\n]*\n?)+/;
+function stripRenovateTable(text) {
+  return String(text).replace(MODEL_TABLE, () => '');
+}
+
+// The packet the local model reviews, built exactly as the benchmark built
+// its packets: title without " - autoclosed", the changed paths, the diff
+// (cut at model_diff_max), and the body cut at Renovate's Configuration
+// section, without HTML comments, cut at model_body_max. Renovate's table is
+// then removed. DEPENDANTS is appended only for a package with dependants.
+// Returns {payload, payload_sha, truncated}, or null when the body has no
+// release-note text left (nothing for the model to read) or the diff is missing.
+function buildModelPayload(pr, files, diff, body, dependants, cfg) {
+  if (typeof diff !== 'string' || !pr || typeof pr.title !== 'string') return null;
+  const c = cfg || {};
+  const diffMax = Number.isInteger(c.model_diff_max) ? c.model_diff_max : 6000;
+  const bodyMax = Number.isInteger(c.model_body_max) ? c.model_body_max : 12000;
+  const title = pr.title.replace(/\s*-\s*autoclosed\s*$/i, '');
+  const paths = (files || []).map((f) => (typeof f === 'string' ? f : f && f.filename)).filter((f) => typeof f === 'string');
+  const d = codePointSlice(diff, diffMax);
+  let b = String(body || '').split(/\n---\s*\n\s*### Configuration/)[0];
+  b = b.replace(/<!--[\s\S]*?-->/g, '');
+  const bc = codePointSlice(b, bodyMax);
+  if (stripRenovateTable(bc.text).trim() === '') return null;
+  let payload = stripRenovateTable(`TITLE: ${title}\nFILES: ${paths.join(', ')}\n\nDIFF:\n${d.text}\n\n${MODEL_BODY_HEADING}\n${bc.text}`);
+  const checks = (dependants || []).map((x) => x && x.check).filter((x) => typeof x === 'string' && x.trim() !== '');
+  if (checks.length) payload += `\n\nDEPENDANTS:\n${checks.join('\n')}`;
+  return { payload, payload_sha: sha256Hex(payload), truncated: d.cut || bc.cut };
+}
+
+// The benchmark's norm_md: applied to both the evidence and the payload, so
+// a quote that differs only in markdown, links, zero-width spaces or arrows
+// still matches.
+function normMd(s) {
+  return String(s === undefined || s === null ? '' : s)
+    .replace(/&#8203;|&#x200b;|​/gi, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[`*|>#]/g, ' ')
+    .replace(/→/g, '->')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const isPlainObject = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
+
+// Checks one posted result against the job it answers.
+//   job   {id, repo, pr, head_sha, payload, payload_sha, truncated, status,
+//          lease_token, lease_expired} as the hook loaded it, or null
+//   body  the posted JSON: {job_id, lease_token, head_sha, model, model_digest,
+//          verdict, confidence, reasons: [{code, evidence}], summary}
+// Returns {valid, reject_reason, verdict, confidence, reasons, summary, model,
+// model_digest}. The hard rejects (bad-lease, superseded, stale-head,
+// model-not-allowed, bad-schema) are stored and leave the job as it is. A
+// reason whose evidence is elided, too short, or not in the payload is kept
+// with kept: false; with no reason kept the result is evidence-not-found.
+function validateModelResult(job, body, cfg) {
+  const b = isPlainObject(body) ? body : {};
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
+  const out = {
+    valid: false,
+    reject_reason: null,
+    verdict: MODEL_VERDICTS.includes(b.verdict) ? b.verdict : null,
+    confidence: typeof b.confidence === 'number' && b.confidence >= 0 && b.confidence <= 1 ? b.confidence : null,
+    reasons: [],
+    summary: str(b.summary, MODEL_SUMMARY_MAX),
+    model: str(b.model, 128),
+    model_digest: str(b.model_digest, 80),
+  };
+  const reject = (why) => Object.assign(out, { valid: false, reject_reason: why });
+  if (!isPlainObject(job)) return reject('bad-lease');
+  if (job.status === 'superseded') return reject('superseded');
+  if (job.status !== 'claimed' || job.lease_expired !== false || typeof b.lease_token !== 'string'
+    || typeof job.lease_token !== 'string' || b.lease_token !== job.lease_token || String(b.job_id) !== String(job.id)) return reject('bad-lease');
+  if (b.head_sha !== job.head_sha) return reject('stale-head');
+  const digest = typeof b.model_digest === 'string' ? b.model_digest.replace(/^sha256:/, '') : null;
+  if (!(cfg.model_allowed || []).some((m) => m.name === b.model && m.digest === digest)) return reject('model-not-allowed');
+  const reasonOk = (r) => isPlainObject(r) && Object.keys(r).every((k) => k === 'code' || k === 'evidence')
+    && typeof r.code === 'string' && r.code.length <= 40 && MODEL_REASON_CODE.test(r.code)
+    && typeof r.evidence === 'string' && r.evidence.length <= MODEL_EVIDENCE_MAX;
+  const schemaOk = Object.keys(b).every((k) => MODEL_BODY_KEYS.includes(k))
+    && MODEL_VERDICTS.includes(b.verdict)
+    && typeof b.confidence === 'number' && Number.isFinite(b.confidence) && b.confidence >= 0 && b.confidence <= 1
+    && Array.isArray(b.reasons) && b.reasons.length >= 1 && b.reasons.length <= 3 && b.reasons.every(reasonOk)
+    && typeof b.summary === 'string' && b.summary.length <= MODEL_SUMMARY_MAX;
+  if (!schemaOk) return reject('bad-schema');
+  const hay = normMd(job.payload);
+  out.reasons = b.reasons.map((r) => {
+    const ev = normMd(r.evidence);
+    let why = null;
+    if (/\.\.\.|…/.test(r.evidence)) why = 'elided';
+    else if (ev.length < MODEL_EVIDENCE_MIN) why = 'too-short';
+    else if (!hay.includes(ev)) why = 'not-found';
+    return why ? { code: r.code, evidence: r.evidence, kept: false, why } : { code: r.code, evidence: r.evidence, kept: true };
+  });
+  if (!out.reasons.some((r) => r.kept)) return reject('evidence-not-found');
+  return Object.assign(out, { valid: true, reject_reason: null });
+}
+
+// What a later model path would do with one result: merge only for a valid,
+// confident low on a job the payload covered in full, while the rules still
+// say review and no R11 render is pending for the head. Everything else,
+// a failed job included, escalates.
+//   result  {valid, verdict, confidence}
+//   job     {status, truncated}
+//   prState {verdict: the current rules verdict for the head, r11_pending}
+function modelOutcome(result, job, cfg, prState) {
+  if (!isPlainObject(job) || job.status === 'failed' || job.status === 'superseded') return 'escalate';
+  if (!isPlainObject(result) || result.valid !== true || result.verdict !== 'low') return 'escalate';
+  if (typeof result.confidence !== 'number' || !(result.confidence >= cfg.model_merge_min_confidence)) return 'escalate';
+  if (job.truncated !== false) return 'escalate';
+  if (!isPlainObject(prState) || prState.r11_pending !== false || prState.verdict !== 'review') return 'escalate';
+  return 'merge';
+}
+
+// One poll's queue work (model_mode shadow or on), for triage.model_queue_sync.
+//   prs       per open PR read this run: {repo, number, head_sha, draft,
+//             user_login, title, body, files (array | null), diff (string |
+//             null), verdict (the current rules verdict for the head | null)}
+//   listed    [{repo, open: [number]}]: repos whose open-PR list was read
+//   results   results with no outcome yet: {id, valid, verdict, confidence,
+//             job_status, truncated, verdict_now, r11_pending}
+// Returns null in mode off, else {enqueue, seen, listed, outcomes}. seen.known
+// is false when the head's state couldn't be read: its jobs for other heads
+// are superseded, its own are left alone.
+function planModelQueue(prs, listed, results, config) {
+  if (config.model_mode === 'off') return null;
+  const enqueue = [];
+  const seen = [];
+  for (const p of prs || []) {
+    if (!p || !Number.isInteger(p.number) || !SHA_RE.test(String(p.head_sha))) continue;
+    const entry = { repo: p.repo, pr: p.number, head_sha: p.head_sha, known: true, payload_sha: null };
+    seen.push(entry);
+    const eligible = !p.draft && config.renovate_logins.includes(p.user_login) && p.verdict === 'review';
+    if (!eligible) {
+      // No verdict yet for this head (capped, or a new ruleset): unknown.
+      if (p.verdict === null || p.verdict === undefined) entry.known = false;
+      continue;
+    }
+    if (!Array.isArray(p.files) || typeof p.diff !== 'string') { entry.known = false; continue; }
+    const ctx = buildContext({ pr: { user_login: p.user_login, body: p.body || '' }, files: { items: p.files } }, config);
+    const built = buildModelPayload({ title: p.title }, p.files, p.diff, p.body, dependantsOf(ctx, config), config);
+    if (!built) continue;
+    entry.payload_sha = built.payload_sha;
+    enqueue.push({ repo: p.repo, pr: p.number, head_sha: p.head_sha, payload_sha: built.payload_sha, payload: built.payload, truncated: built.truncated });
+  }
+  const outcomes = (results || []).map((r) => ({
+    id: r.id,
+    outcome: modelOutcome(r, { status: r.job_status, truncated: r.truncated }, config, { verdict: r.verdict_now || null, r11_pending: r.r11_pending === true }),
+  }));
+  return { enqueue, seen, listed: listed || [], outcomes };
+}
+
 const RULES_EXPORTS = {
   RESULTS, VERDICTS, WRITE_MODES, CHECK_IDS, MERGE_MODES,
   parseConfigYaml, loadConfig, reposFromConfigLine, assertReposMatch, parseVersion, compareVersions, satisfies, classifyUpdate,
@@ -3693,6 +3920,8 @@ const RULES_EXPORTS = {
   r11ForRequest, r11Summary, r11Line, r11Cache, checkR11, applyR11, planRenderRequests, r11Results, rawFileUrl, fetchHelmReleaseFiles,
   DRIFT_SECTIONS, DRIFT_KINDS, DRIFT_FILES, deriveRenovateRules, compareRules, renovateRuleKey, rulesDriftLine, rulesFileUrl, touchesRules,
   rulesDriftForPr, planRulesDrift,
+  MODEL_MODES, MODEL_VERDICTS, MODEL_OUTCOMES, MODEL_REJECTS, loadModel, buildModelPayload, stripRenovateTable, normMd,
+  validateModelResult, modelOutcome, planModelQueue,
 };
 
 if (typeof module !== 'undefined' && module.exports && typeof $input === 'undefined') {

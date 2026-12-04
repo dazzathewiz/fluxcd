@@ -129,6 +129,17 @@ spec:
           n8n publish:workflow --id=TriagePoll000001
           n8n publish:workflow --id=TriageBeat000001
           n8n publish:workflow --id=TriageWatch00001
+          # The local-model hook's webhooks check a Header Auth credential that
+          # the overwrite fills. Without a token of at least 32 characters the
+          # hook stays unpublished (import unpublished it), so no webhook answers.
+          if node -e '
+            const v = ((JSON.parse(process.env.CREDENTIALS_OVERWRITE_DATA || "{}").httpHeaderAuth) || {}).value || "";
+            process.exit(/^Bearer [^\s]{32,}$/.test(v) ? 0 : 1);
+          '; then
+            n8n publish:workflow --id=TriageModelHook1
+          else
+            echo "TriageModelHook1 not published: no triage-model-token (32+ characters)"
+          fi
         envFrom:
         - configMapRef:
             name: n8n-env

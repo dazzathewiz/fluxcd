@@ -867,12 +867,17 @@ test('the ExternalSecret decodes the key, and only the decoded form reaches the 
     'GITHUB_TOKEN', 'HA_HEARTBEAT_URL', 'N8N_ENCRYPTION_KEY', 'POSTGRES_PASSWORD', 'REDACTION_PATTERNS', 'TRIAGE_DB_PASSWORD',
     'TRIAGE_MERGE_DB_PASSWORD', 'TRIAGE_RENDER_DB_PASSWORD']);
   assert.ok(!outputs.some((k) => k.startsWith('GITHUB_APP_PRIVATE_KEY')), 'the key reaches n8n only inside the overwrite');
-  // Every 1Password field is a template input; each but the base64 key is passed through.
+  // Every 1Password field is a template input; each but the base64 key and the
+  // local-model hook's token is passed through. Those two reach n8n only inside
+  // the overwrite.
   const inputs = Array.from(es.matchAll(/- secretKey: ([A-Z0-9_]+)/g)).map((m) => m[1]);
   for (const k of inputs) {
-    if (k === 'GITHUB_APP_PRIVATE_KEY_B64') continue;
+    if (k === 'GITHUB_APP_PRIVATE_KEY_B64' || k === 'TRIAGE_MODEL_TOKEN') continue;
     assert.ok(template.includes(`${k}: '{{ .${k} }}'`), k);
   }
+  assert.ok(inputs.includes('TRIAGE_MODEL_TOKEN') && !outputs.includes('TRIAGE_MODEL_TOKEN'));
+  assert.equal((template.match(/\.TRIAGE_MODEL_TOKEN\b/g) || []).length, 1, 'used once, for the httpHeaderAuth overwrite');
+  assert.match(template, /"httpHeaderAuth":\{"name":"Authorization","value":\{\{ printf "Bearer %s" \.TRIAGE_MODEL_TOKEN \| toJson \}\}\}\}$/m);
   const decodes = template.match(/\.GITHUB_APP_PRIVATE_KEY_B64 \| b64dec/g);
   assert.equal(decodes.length, 1, 'decoded once, for the jwtAuth overwrite');
   assert.match(template, /"jwtAuth":\{"privateKey":\{\{ \.GITHUB_APP_PRIVATE_KEY_B64 \| b64dec \| toJson \}\}\}/);
