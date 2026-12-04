@@ -1,8 +1,0 @@
-# L9 drill B. Not referenced by any kustomization, so nothing is applied.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: l9-drill-b
-  namespace: tools
-data:
-  run: "1"

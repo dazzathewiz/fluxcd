@@ -1139,7 +1139,7 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
   `drill_branch_prefix` in this repo (not a fork), the author is the repo's bot
   account (the owner's login plus `-bot`), and every changed file, old path
   included, is under `drill_paths`. The approval path below must hold as well.
-- **`on`**: merges PRs that pass the class or approval path.
+- **`on`** (shipped): merges PRs that pass the class or approval path.
 
 ### Each run
 
