@@ -50,13 +50,14 @@ into Secret `n8n-secrets`:
 | `github-app-private-key-b64` | Only decoded, inside `CREDENTIALS_OVERWRITE_DATA` (`jwtAuth`) | Signs the App JWT in the `PR triage: publish` sub-workflow |
 | `ha-heartbeat-url` | `HA_HEARTBEAT_URL` | Seeded into `triage.alert_target`; see [Dead-man](#dead-man) |
 | `triage-render-db-password` | `TRIAGE_RENDER_DB_PASSWORD` (also the only key of `triage-render-secrets`) | The `triage_render` role's password, set by the `triage-schema` initContainer; the [R11](#r11-rendered-chart-diff) job's login |
+| `triage-model-token` | Only inside `CREDENTIALS_OVERWRITE_DATA` (`httpHeaderAuth`, as `Bearer <token>`) | The bearer token of the [local-model hook](#local-model-review-shadow); random, at least 32 characters |
 
 `n8n-secrets` also takes one field from another item, `triage-merger`:
 `db-password` becomes `TRIAGE_MERGE_DB_PASSWORD`, the `triage_merge` role's
 password. That item's App key never reaches `n8n-secrets`; see
 [Merger](#merger).
 
-All nine fields must exist before the ExternalSecret syncs: a missing one stops
+All ten fields must exist before the ExternalSecret syncs: a missing one stops
 the whole Secret updating. The private key is the App's PEM, base64-encoded onto
 one line, because 1Password password fields flatten line breaks. The template
 decodes it (`b64dec`) into the `jwtAuth` overwrite, the key's only copy in the
@@ -66,7 +67,8 @@ parses as an RSA key, without printing it, and fails the pod start if not.
 
 The ExternalSecret uses `mergePolicy: Replace` and templates every key the
 Secret holds. Most are passed through unchanged. `CREDENTIALS_OVERWRITE_DATA` is
-built from `github-token`, `db-password` and `github-app-private-key-b64`, and
+built from `github-token`, `db-password`, `github-app-private-key-b64` and
+`triage-model-token`, and
 `TRIAGE_DB_PASSWORD` is derived from `db-password`. The 1Password fields are only
 template inputs, so a field that no template names never reaches the Secret.
 See [Credential overwrites](#credential-overwrites) and
@@ -180,7 +182,7 @@ forward.
 The workflows live in `apps/tools/n8n/workflows/`, one JSON file each, with a fixed
 `id`. On every pod start the `import-workflows` initContainer runs:
 
-1. `n8n import:credentials --separate` for the three credential records in
+1. `n8n import:credentials --separate` for the four credential records in
    `credentials/`
 2. `n8n import:workflow --separate` for every workflow file
 3. `n8n publish:workflow --id=<id>` for each workflow
@@ -229,9 +231,9 @@ same PR.
 
 ## Credential overwrites
 
-The workflows use three stored credentials, a `githubApi`, a `postgres` and a
-`jwtAuth` (PEM key, RS256), imported from `credentials/` with every secret field
-empty. n8n fills empty fields at run
+The workflows use four stored credentials, a `githubApi`, a `postgres`, a
+`jwtAuth` (PEM key, RS256) and an `httpHeaderAuth` (the local-model hook's
+token), imported from `credentials/` with every secret field empty. n8n fills empty fields at run
 time from `CREDENTIALS_OVERWRITE_DATA`, a JSON object keyed by credential type that
 the ExternalSecret templates from 1Password. So the credential records in the
 database hold no secret, and rotating the token is a 1Password change plus a pod
@@ -1325,6 +1327,95 @@ prune. `triage.merges`, `merger_beat()` and the role stay behind, unused.
 Reverting P9d leaves `triage.reverts`, the resolution columns and the new
 functions unused, and the merger goes back to computing later-ok itself.
 
+## Local model review (shadow)
+
+A local model on the laptop reviews the Renovate PRs the rules leave at
+`review`. n8n queues the work, the laptop pulls it over three webhooks, and n8n
+checks every result against what it sent. In `model_mode: "shadow"` the results
+and what a model path *would* do go to the database only. **Nothing public
+changes yet**: no label, comment, status or merge comes from the model. The
+comment line, the `deep-review` raise and a merger path are later work.
+
+**The queue.** Each poll run (shadow only; `off` does none of it) passes the
+open PRs it read to `planModelQueue` in `rules.js`, and one call to
+`triage.model_queue_sync` does the database work:
+
+- **Enqueue** a job for each open, non-draft PR by a `renovate_logins` author
+  whose current verdict for its head is `review` and whose body still has
+  release-note text. The job holds the payload, its sha256 and whether a cut
+  shortened it; `(repo, pr, head_sha, payload_sha)` is unique, so a repeat
+  changes nothing. The payload is the benchmark packet, built the same way:
+  title, changed paths, the diff (`PR diff` reads it as `gh pr diff` would)
+  cut at `model_diff_max`, and the body cut at Renovate's Configuration
+  section, without HTML comments, cut at `model_body_max`, then without
+  Renovate's update table. A package with `dependants` gets their checks
+  appended under `DEPENDANTS:`.
+- **Supersede** an open job whose PR left an open list that was read, whose
+  head moved, or whose head is no longer queued with that payload (new verdict,
+  new body).
+- **Fail** a claimed job whose lease ran out with no attempt left
+  (`model_max_attempts`). It gets a result row with `attempts-exhausted` and
+  outcome `escalate`.
+- **Outcome**: each result that finished its job gets `merge` or `escalate`
+  (`modelOutcome`). `merge` needs a valid `low` at or above
+  `model_merge_min_confidence`, an uncut payload, no pending R11 render for the
+  head, and a rules verdict that is still `review`. Anything else escalates.
+
+**The endpoints.** Workflow `TriageModelHook1` (`PR triage: local-model hook`)
+answers three `POST`s under `/webhook/` on the n8n host:
+
+| Path | Body | Response |
+| --- | --- | --- |
+| `triage/claim` | `{device, max}` | `{jobs: [{id, pr, head_sha, payload}], lease_token}`: up to `model_claim_max` jobs, oldest first, leased for `model_lease_min` minutes. In mode `off`, no jobs. |
+| `triage/heartbeat` | `{lease_token}` | `{ok}`: extends every live lease under the token |
+| `triage/result` | `{job_id, lease_token, head_sha, model, model_digest, verdict, confidence, reasons: [{code, evidence}], summary}` | `{accepted, reason}` |
+
+Each needs `Authorization: Bearer <triage-model-token>` (a Header Auth
+credential filled by the overwrite); without it n8n refuses the request. The
+workflow saves no execution, success or error, because the request headers
+carry the token, and it isn't offered to MCP. The `import-workflows`
+initContainer publishes it only when the overwrite holds a token of at least
+32 characters; otherwise it stays unpublished and no webhook answers.
+
+Claiming is one statement in `triage.model_claim` (`FOR UPDATE SKIP LOCKED`),
+so two claims never get the same job. A lease that runs out is claimed again,
+and each claim counts an attempt. The three webhooks, and the poll, write the
+model tables only through definer functions with a pinned `search_path`
+(`model_claim`, `model_heartbeat`, `model_submit`, `model_queue_sync`). The
+`triage` role has `EXECUTE` on those and `SELECT` on the two tables, nothing
+more.
+
+**Validation** (`validateModelResult`). Every result is stored, in
+`triage.model_results`. Hard rejects leave the job as it is:
+`bad-lease` (no such claimed job, another token, or the lease ran out),
+`superseded`, `stale-head` (not the job's head), `model-not-allowed` (name and
+digest must match a `model_allowed` entry), and `bad-schema` (verdict
+`low`/`review`/`block`, confidence 0 to 1, one to three reasons with a
+kebab-case `code` of at most 40 characters and a string `evidence`, a
+`summary` of at most 600 characters). Each reason is then checked: evidence
+that elides (`...` or `…`), is under 12 characters once normalised, or isn't in
+the payload is marked `kept: false`. Both sides are normalised first (`normMd`:
+zero-width spaces, link targets, markdown punctuation and arrows removed,
+whitespace collapsed, lower case), so a quote that differs only in markdown
+still counts. With no reason kept the result is `evidence-not-found`: stored
+invalid, and it finishes the job. `model_submit` checks the lease again under a
+row lock before it finishes a job.
+
+**What shadow records.** `triage.model_jobs` (the queue, with status, lease
+holder and attempts) and `triage.model_results` (each result, why it was
+rejected, which reasons were kept, and the outcome). The heartbeat's
+`triage-poll` row carries `detail.model`: pending, claimed and failed job
+counts and the last result's time. Nothing alerts on it: the laptop sleeping is
+normal. `prune_runs` removes jobs and results after 30 days.
+
+**Off switch.** `model_mode: "off"` in `config.yaml`: the poll queues and
+records nothing, and a claim returns no jobs. Removing the token unpublishes
+the hook on the next pod start. `model_mode: "on"` is rejected by config
+validation until the model path exists.
+
+**Rollback** is `git revert`: the two tables and the four functions stay
+behind, unused, and so does the `triage-model-token` field.
+
 ## Upgrades
 
 - The n8n image is pinned to an exact version, and Renovate bumps it after a 7-day
@@ -1356,6 +1447,12 @@ functions unused, and the merger goes back to computing later-ok itself.
   working record. A lost cursor restarts the watch an hour back.
 - `triage.render_requests` and `triage.renders`: R11's working record. A lost
   request is queued again the next time the PR is triaged.
+- `triage.model_jobs` and `triage.model_results`: the local-model queue's
+  working record. Open PRs are queued again on the next poll that reads them;
+  past results are kept only by the volume backups.
+- The laptop side of the [local-model review](#local-model-review-shadow): the
+  model runtime and the client that claims jobs and posts results. A private
+  record of how it's set up exists outside this repo.
 - `triage.merges`: what the merger merged. Not rebuilt by any run; the volume
   backups hold it. The merges themselves are in the repo's history.
 - The merger App, its installation, the `require-triage` and `protect-main`

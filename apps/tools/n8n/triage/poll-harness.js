@@ -107,7 +107,10 @@ function code(n, out, input, idx) {
 // ------------------------------------------------------------ the database
 
 function newDb() {
-  return { runs: [], verdicts: [], publications: {}, config: {}, render_requests: [], renders: [], heartbeat: {}, merges: [], watches: [], clock: Date.parse('2026-11-20T00:00:00Z') };
+  return {
+    runs: [], verdicts: [], publications: {}, config: {}, render_requests: [], renders: [], heartbeat: {}, merges: [], watches: [],
+    model_jobs: [], model_results: [], model_syncs: [], clock: Date.parse('2026-11-20T00:00:00Z'),
+  };
 }
 const iso = (t) => new Date(t).toISOString();
 const keyOf = (o) => `${o.repo}#${o.pr}@${o.head_sha}`;
@@ -158,8 +161,48 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
       failed_watches: (db.watches || []).filter((w) => ['failed', 'timeout'].includes(w.status))
         .map((w) => ({ repo: w.repo, pr: w.pr, merge_sha: w.merge_sha, status: w.status, resolved_at: w.resolved_at || null, action: w.action || null })),
       app_id: db.config['github-app-id'] || null, installation_id: db.config['github-app-installation-id'] || null,
+      model_results: modelResultsAwaiting(db),
     },
   };
+}
+
+// ------------------------------------------------------------ the model queue
+
+// Start run's model_results: results that finished their job with no outcome.
+function modelResultsAwaiting(db) {
+  return (db.model_results || [])
+    .filter((r) => r.outcome == null && (r.valid || r.reject_reason === 'evidence-not-found'))
+    .map((r) => {
+      const j = (db.model_jobs || []).find((x) => x.id === r.job_id);
+      if (!j) return null;
+      return {
+        id: r.id, repo: j.repo, pr: j.pr, head_sha: j.head_sha, valid: r.valid, verdict: r.verdict, confidence: r.confidence,
+        job_status: j.status, truncated: j.truncated,
+        r11_pending: (db.render_requests || []).some((rq) => rq.repo === j.repo && rq.pr === j.pr && rq.head_sha === j.head_sha && rq.status === 'pending'),
+      };
+    })
+    .filter(Boolean);
+}
+
+// triage.model_queue_sync, modelled (model-db.test.js runs the SQL itself):
+// outcomes, supersede, enqueue. No lease clock here, so no fail step.
+function modelQueueSync(db, sync) {
+  db.model_syncs.push(sync);
+  for (const o of sync.outcomes || []) {
+    const r = db.model_results.find((x) => x.id === o.id);
+    if (r && r.outcome == null) r.outcome = o.outcome;
+  }
+  for (const j of db.model_jobs) {
+    if (!['pending', 'claimed'].includes(j.status)) continue;
+    const listed = (sync.listed || []).find((l) => l.repo === j.repo);
+    const gone = listed && !listed.open.includes(j.pr);
+    const moved = (sync.seen || []).some((s) => s.repo === j.repo && s.pr === j.pr && (s.head_sha !== j.head_sha || (s.known && s.payload_sha !== j.payload_sha)));
+    if (gone || moved) j.status = 'superseded';
+  }
+  for (const e of sync.enqueue || []) {
+    if (db.model_jobs.some((x) => x.repo === e.repo && x.pr === e.pr && x.head_sha === e.head_sha && x.payload_sha === e.payload_sha)) continue;
+    db.model_jobs.push(Object.assign({ id: db.model_jobs.length + 1, status: 'pending', attempts: 0 }, e));
+  }
 }
 
 // The Renders node's SQL, for one PR read URLs item: the head SHA's requests,
@@ -281,11 +324,12 @@ async function runPoll(opts) {
   each('Label events', out['PR read URLs']);
   each('Stored comment', out['PR read URLs']);
   each('PR comments', out['Stored comment']);
-  assert.deepEqual(next(POLL, 'PR read URLs'), ['Label events', 'Stored comment', 'Renders', 'Reverted PR', 'Reverted PR files', 'Cluster version']);
+  assert.deepEqual(next(POLL, 'PR read URLs'), ['Label events', 'Stored comment', 'Renders', 'Reverted PR', 'Reverted PR files', 'PR diff', 'Cluster version']);
   const ys = next(POLL, 'PR read URLs').map((n) => nodeOf(POLL, n).position[1]);
   assert.deepEqual(ys.slice().sort((a, b) => a - b), ys, 'branches top to bottom: Cluster version, then Triage, last');
   each('Reverted PR', out['PR read URLs']);
   each('Reverted PR files', out['PR read URLs']);
+  each('PR diff', out['PR read URLs']);
   out.Renders = out['PR read URLs'].map((it, i) => ({ json: readRenders(db, it.json, start.row.ruleset), pairedItem: { item: i } }));
   out['Cluster version'] = [{ json: opts.cluster || { statusCode: 200, headers: {}, body: { gitVersion: 'v1.34.12+k3s1', gitCommit: 'c' } } }];
   const ctx = vm.createContext({
@@ -300,8 +344,8 @@ async function runPoll(opts) {
   assert.equal(runItem.kind, 'run');
 
   // Branches in canvas order (executionOrder v1): verdicts, plans, render
-  // requests, rules drift, run summary.
-  assert.deepEqual(next(POLL, 'Triage'), ['Verdicts only', 'Plans only', 'Render requests only', 'Rules drift only', 'Run summary only']);
+  // requests, rules drift, the model queue, run summary.
+  assert.deepEqual(next(POLL, 'Triage'), ['Verdicts only', 'Plans only', 'Render requests only', 'Rules drift only', 'Model queue only', 'Run summary only']);
   const tys = next(POLL, 'Triage').map((n) => nodeOf(POLL, n).position[1]);
   assert.deepEqual(tys.slice().sort((a, b) => a - b), tys, 'branches top to bottom');
 
@@ -384,6 +428,16 @@ async function runPoll(opts) {
     const [alertedJson, code2] = param(nodeOf(POLL, 'Record drift alert').parameters.options.queryReplacement, scope(out, out['Alert rules drift'][0].json, 0));
     if (code2 >= 200 && code2 <= 299) db.heartbeat['rules-drift'].detail.alerted = JSON.parse(alertedJson);
   }
+  // Record model queue
+  const modelItems = out.Triage.filter((i) => i.json.kind === 'model_queue');
+  assert.ok(modelItems.length <= 1, 'at most one model queue item per run');
+  out['Model queue only'] = modelItems;
+  assert.deepEqual(next(POLL, 'Model queue only'), ['Record model queue']);
+  for (const it of modelItems) {
+    const [syncJson, tries] = param(nodeOf(POLL, 'Record model queue').parameters.options.queryReplacement, scope(out, it.json, 0));
+    assert.equal(tries, it.json.max_attempts);
+    modelQueueSync(db, JSON.parse(syncJson));
+  }
   // Finish run
   const [runId, , ok, etags, mode, healthy, driftJson] = param(nodeOf(POLL, 'Finish run').parameters.options.queryReplacement, scope(out, runItem, 0));
   const outcomes = Object.values(db.publications).filter((p) => p.run_id === runId).map((p) => p.outcome);
@@ -399,4 +453,4 @@ async function runPoll(opts) {
   return { run: start.run, runItem, plans: plans.map((p) => p.json.plan), calls, alerts, out };
 }
 
-module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso };
+module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelQueueSync };
