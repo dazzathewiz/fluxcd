@@ -1,0 +1,47 @@
+# L9 drill: an image tag that does not exist, so the rollout fails.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: l9-drill
+  namespace: tools
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 120
+  selector:
+    matchLabels:
+      app: l9-drill
+  template:
+    metadata:
+      labels:
+        app: l9-drill
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: drill
+          image: busybox:0.0.0-l9-drill
+          command: ["sleep", "3600"]
+          resources:
+            requests:
+              cpu: 1m
+              memory: 8Mi
+            limits:
+              memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: l9-drill
+  namespace: tools
+spec:
+  podSelector:
+    matchLabels:
+      app: l9-drill
+  policyTypes: [Ingress, Egress]
