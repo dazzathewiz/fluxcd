@@ -107,7 +107,7 @@ function code(n, out, input, idx) {
 // ------------------------------------------------------------ the database
 
 function newDb() {
-  return { runs: [], verdicts: [], publications: {}, config: {}, render_requests: [], renders: [], heartbeat: {}, clock: Date.parse('2026-11-20T00:00:00Z') };
+  return { runs: [], verdicts: [], publications: {}, config: {}, render_requests: [], renders: [], heartbeat: {}, merges: [], watches: [], clock: Date.parse('2026-11-20T00:00:00Z') };
 }
 const iso = (t) => new Date(t).toISOString();
 const keyOf = (o) => `${o.repo}#${o.pr}@${o.head_sha}`;
@@ -154,6 +154,9 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
       rules_drift: rd,
       rules_drift_etag: rd && rd.config_sha === sha && typeof rd.drift === 'boolean' ? rd.etag || null : null,
       seen: Array.from(seen), previous: {}, publications: pubs, sha_seen: shaSeen, head_recorded: recorded, current_verdicts: current,
+      merger_merges: (db.merges || []).map((m) => ({ repo: m.repo, pr: m.pr, merge_sha: m.merge_sha, path: m.path })),
+      failed_watches: (db.watches || []).filter((w) => ['failed', 'timeout'].includes(w.status))
+        .map((w) => ({ repo: w.repo, pr: w.pr, merge_sha: w.merge_sha, status: w.status, resolved_at: w.resolved_at || null, action: w.action || null })),
       app_id: db.config['github-app-id'] || null, installation_id: db.config['github-app-installation-id'] || null,
     },
   };
@@ -278,7 +281,11 @@ async function runPoll(opts) {
   each('Label events', out['PR read URLs']);
   each('Stored comment', out['PR read URLs']);
   each('PR comments', out['Stored comment']);
-  assert.deepEqual(next(POLL, 'PR read URLs'), ['Label events', 'Stored comment', 'Renders', 'Cluster version']);
+  assert.deepEqual(next(POLL, 'PR read URLs'), ['Label events', 'Stored comment', 'Renders', 'Reverted PR', 'Reverted PR files', 'Cluster version']);
+  const ys = next(POLL, 'PR read URLs').map((n) => nodeOf(POLL, n).position[1]);
+  assert.deepEqual(ys.slice().sort((a, b) => a - b), ys, 'branches top to bottom: Cluster version, then Triage, last');
+  each('Reverted PR', out['PR read URLs']);
+  each('Reverted PR files', out['PR read URLs']);
   out.Renders = out['PR read URLs'].map((it, i) => ({ json: readRenders(db, it.json, start.row.ruleset), pairedItem: { item: i } }));
   out['Cluster version'] = [{ json: opts.cluster || { statusCode: 200, headers: {}, body: { gitVersion: 'v1.34.12+k3s1', gitCommit: 'c' } } }];
   const ctx = vm.createContext({
@@ -295,8 +302,8 @@ async function runPoll(opts) {
   // Branches in canvas order (executionOrder v1): verdicts, plans, render
   // requests, rules drift, run summary.
   assert.deepEqual(next(POLL, 'Triage'), ['Verdicts only', 'Plans only', 'Render requests only', 'Rules drift only', 'Run summary only']);
-  const ys = next(POLL, 'Triage').map((n) => nodeOf(POLL, n).position[1]);
-  assert.deepEqual(ys.slice().sort((a, b) => a - b), ys, 'branches top to bottom');
+  const tys = next(POLL, 'Triage').map((n) => nodeOf(POLL, n).position[1]);
+  assert.deepEqual(tys.slice().sort((a, b) => a - b), tys, 'branches top to bottom');
 
   // Insert verdict
   const verdicts = out.Triage.filter((i) => i.json.kind === 'verdict');

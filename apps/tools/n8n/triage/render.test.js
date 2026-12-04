@@ -512,7 +512,7 @@ test('poll SQL: Renders reads one head SHA and sends docs only without a stored 
   // Renders runs before the Triage branch, and the queue before Finish run.
   const ys = (names) => names.map((n) => node(n).position[1]);
   const kids = h.POLL.connections['PR read URLs'].main[0].map((l) => l.node);
-  assert.deepEqual(kids, ['Label events', 'Stored comment', 'Renders', 'Cluster version']);
+  assert.deepEqual(kids, ['Label events', 'Stored comment', 'Renders', 'Reverted PR', 'Reverted PR files', 'Cluster version']);
   assert.deepEqual(ys(kids), ys(kids).slice().sort((a, b) => a - b));
   assert.ok(node('Render requests only').position[1] < node('Run summary only').position[1]);
 });

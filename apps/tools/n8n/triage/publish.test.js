@@ -62,7 +62,8 @@ function makeGithub(db) {
   };
   const prJson = (pr) => ({
     number: pr.number, url: `${API}/pulls/${pr.number}`, issue_url: `${API}/issues/${pr.number}`, html_url: `https://github.com/${REPO}/pull/${pr.number}`,
-    state: 'open', draft: !!pr.draft, title: pr.title, body: '', created_at: pr.created_at, user: { login: pr.user },
+    state: pr.state || 'open', draft: !!pr.draft, title: pr.title, body: pr.body || '', created_at: pr.created_at, user: { login: pr.user },
+    merged_at: pr.merged_at || null, merge_commit_sha: pr.merge_sha || null, merged_by: pr.merged_by ? { login: pr.merged_by } : null,
     head: { sha: pr.head_sha, ref: `renovate/x-${pr.number}` }, base: { repo: { full_name: REPO, url: API, owner: { login: OWNER } } },
     labels: pr.labels.map((name) => ({ name })), mergeable: true, mergeable_state: 'clean', changed_files: (pr.files || []).length,
   });
@@ -95,7 +96,7 @@ function makeGithub(db) {
       const name = decodeURIComponent(m[1]);
       return state.labels.includes(name) ? { statusCode: 200, headers: {}, body: { name } } : { statusCode: 404, headers: {}, body: {} };
     }
-    if (method === 'GET' && p === '/pulls') return { statusCode: 200, headers: { etag: '"l"' }, body: Object.values(state.prs).map(prJson) };
+    if (method === 'GET' && p === '/pulls') return { statusCode: 200, headers: { etag: '"l"' }, body: Object.values(state.prs).filter((x) => x.state !== 'closed').map(prJson) };
     if ((m = p.match(/^\/pulls\/(\d+)(\/files)?$/))) {
       const pr = state.prs[m[1]];
       if (!pr) return { statusCode: 404, headers: {}, body: {} };
@@ -1085,3 +1086,58 @@ test('Start run, Record publish and the schema carry the automerge columns', () 
   const body = h.nodeOf(h.PUBLISH, 'Set automerge status').parameters.jsonBody;
   assert.ok(body.includes(`context: '${CONFIG.automerge_context}'`));
 });
+
+// ------------------------------------------------------------ the revert path end to end
+
+{
+  const MERGER = `${rules.loadConfig(LABELS_TEXT).merger_app_slug}[bot]`;
+  const MSHA = sha('9');
+  const MERGED = [{ filename: 'apps/tools/drill/deploy.yaml', status: 'added', patch: '@@ -0,0 +1,2 @@\n+kind: Deployment\n+metadata: {}' }];
+  const INVERSE = [{ filename: 'apps/tools/drill/deploy.yaml', status: 'removed', patch: '@@ -1,2 +0,0 @@\n-kind: Deployment\n-metadata: {}' }];
+  const setup = (o) => {
+    const t = env();
+    const x = Object.assign({ merged_by: MERGER, record: true, files: INVERSE, author: MERGER, pr: 400 }, o || {});
+    t.gh.pr(400, sha('8'), { state: 'closed', merge_sha: MSHA, merged_at: '2026-11-19T00:00:00Z', merged_by: x.merged_by, files: MERGED, user: 'dtw-drill-bot[bot]', body: 'drill' });
+    t.gh.pr(401, S.a, { user: x.author, title: 'Revert "drill"', body: `Reverts it.\n\nrollback: revert\n${rules.revertMarker(x.pr, MSHA)}`, files: x.files });
+    if (x.record) t.db.merges.push({ repo: REPO, pr: 400, merge_sha: MSHA, path: 'test' });
+    t.db.watches.push({ repo: REPO, pr: 400, merge_sha: MSHA, status: 'failed', resolved_at: null, action: 'revert' });
+    return t;
+  };
+
+  test('revert path: the merger\'s exact revert gets only the automerge status, success; no verdict, label or comment', async () => {
+    const t = setup();
+    const r = await t.poll();
+    assert.deepEqual(appWrites(r), [STATUS_WRITE(S.a)]);
+    assert.deepEqual([t.automerge(S.a).state, t.automerge(S.a).description], ['success', rules.AUTOMERGE_DESCRIPTIONS.revert]);
+    assert.equal(t.status(S.a), null, 'no verdict status');
+    assert.deepEqual(t.managed(401), []);
+    assert.deepEqual(t.triageComments(401), []);
+    assert.ok(!t.db.verdicts.some((v) => v.pr === 401), 'never triaged');
+    const again = await t.poll();
+    assert.deepEqual(again.writes, []);
+  });
+
+  test('revert path: the merged_by fallback works without a merges row', async () => {
+    const t = setup({ record: false });
+    await t.poll();
+    assert.equal(t.automerge(S.a).state, 'success');
+  });
+
+  test('revert path: forgeries get failure', async () => {
+    const cases = [
+      [{ merged_by: 'repo-owner', record: false }, 'revert-merge'],
+      [{ files: INVERSE.concat([{ filename: 'apps/tools/x.yaml', status: 'added', patch: '@@ -0,0 +1 @@\n+x' }]) }, 'revert-diff'],
+      [{ files: [Object.assign({}, INVERSE[0], { patch: INVERSE[0].patch.replace('kind: Deployment', 'kind: Service') })] }, 'revert-diff'],
+    ];
+    for (const [o, why] of cases) {
+      const t = setup(o);
+      await t.poll();
+      assert.deepEqual([t.automerge(S.a).state, t.automerge(S.a).description], ['failure', rules.AUTOMERGE_DESCRIPTIONS[why]], why);
+      assert.deepEqual(t.managed(401), [], why);
+    }
+    // Not the merger's PR: an ordinary PR, triaged by R1-R11.
+    const t = setup({ author: 'someone' });
+    await t.poll();
+    assert.ok(t.db.verdicts.some((v) => v.pr === 401));
+  });
+}

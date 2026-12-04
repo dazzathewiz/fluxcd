@@ -596,8 +596,9 @@ commit.
 
 A second commit status the App sets on each head SHA, from the run after that
 SHA's verdict is first published. Nothing is posted while a head SHA is
-untriaged. It's `success` on one of two paths and `failure` otherwise, with the
-first reason that failed as a fixed description:
+untriaged (except on the revert path, below). It's `success` on one of three
+paths and `failure` otherwise, with the first reason that failed as a fixed
+description:
 
 - **Class:** the App published `low-risk` on this SHA under the current ruleset,
   with no human override. Every change is a container image update (digest,
@@ -608,6 +609,22 @@ first reason that failed as a fixed description:
   from config). That event must be later than the time n8n first recorded the
   head SHA, and later than any force push. The verdict isn't `blocked`, and no
   changed file is under `approval_excluded_paths`.
+- **Revert:** the merger's own revert of a failed merge (see
+  [Auto-revert](#auto-revert)). All of these hold:
+  - the author is `<merger_app_slug>[bot]`;
+  - the body has exactly one marker `<!-- merger-revert: pr=<n> merge=<sha> -->`;
+  - PR `n` was merged at `sha` by the merger: a `triage.merges` row, or
+    GitHub's `merged_by`;
+  - PR `n` isn't itself a revert;
+  - its latest watch is `failed` or `timeout`, unresolved, with action
+    `revert`;
+  - every file of both PRs is listed, and the revert's changes are exactly the
+    inverse of the merge's: the same files, each status and rename swapped,
+    and each patch's hunks inverted line for line;
+  - no `no-automerge`.
+
+  A revert PR gets no verdict, label or comment: R1–R11 are skipped for it and
+  only this status is posted. The description is generic and names no PR.
 
 `no-automerge` (`no_automerge_label`) on a PR makes it `failure` on both paths.
 It's a person's label: the App never adds or removes it, and it isn't an
@@ -807,8 +824,9 @@ which n8n users can see.
 
 ## R10: post-merge watch
 
-`PR triage: post-merge watch` (`TriageWatch00001`) runs every 5 minutes. It is
-alert-only: nothing reverts anything.
+`PR triage: post-merge watch` (`TriageWatch00001`) runs every 5 minutes. It
+labels, comments and alerts; it never reverts anything itself. The merger
+reverts its own failed merges (see [Auto-revert](#auto-revert)).
 
 **What's watched.** Every merge to the default branch, whoever merged it. The
 watcher lists closed PRs (`sort=updated`, with an ETag) and takes merges newer than
@@ -873,7 +891,7 @@ records `ok`. On `failed` or `timeout`, exactly one of these labels:
 
 | Label | When | What to do |
 | --- | --- | --- |
-| `rollout:revert` | attributed to this merge, not fix-forward | Revert by hand: no automated merger made the merge, so nothing reverts it |
+| `rollout:revert` | attributed to this merge, not fix-forward | If the merger made the merge, it opens and merges the revert; otherwise revert by hand |
 | `rollout:fix-forward` | attributed to this merge, fix-forward | Fix forward; never revert |
 | `rollout:investigate` | a shared failure (a group of two or more) | Find which merge broke it; a fix-forward member still isn't reverted |
 
@@ -887,17 +905,38 @@ One Home Assistant alert goes through `TriageAlertV01` per attributed failure, a
 one per group (sent for its lowest watch id):
 
 ```json
-{"source": "pr-watch", "pr": 287, "prs": [287], "status": "failed", "action": "revert", "fix_forward": false, "checked": "<ISO-8601 UTC>"}
+{"source": "pr-watch", "pr": 287, "prs": [287], "status": "failed", "action": "revert", "fix_forward": false, "auto_revert": false, "checked": "<ISO-8601 UTC>"}
 ```
 
 `action` is `revert`, `fix-forward` or `investigate`. `prs` lists the PR numbers,
 one for an attributed failure; `pr` is the first of them. `fix_forward` is true
-if any PR in it is. No URL, name or cluster detail goes in it.
+if any PR in it is. `auto_revert` is true when the merger will attempt a revert:
+`action` is `revert`, `merge_mode` isn't `off`, the merge was the merger's
+(`triage.merges` or `merged_by`), and it isn't itself a revert. The comment
+then says the merger opens a revert PR instead of "Revert by hand". No URL, name
+or cluster detail goes in the alert.
 
 There is never a second comment for one merge SHA, and never an alert on `ok`.
 The watcher only reads the fix-forward marker; the triage comment doesn't mention
 it. The old `triage:post-merge-*` labels stay on the PRs that have them; the
 watcher no longer writes them.
+
+**Resolution.** A `failed` or `timeout` watch stays a failure until it
+resolves. Each run re-reads the failing targets of every unresolved failure
+(at most 50) through `TriageClusterV01`, and sets `triage.watches.resolved_at`
+and `resolution` when every failing target (each one not `ok` in its last
+detail) is one of:
+
+- **`later-ok`**: a later merge's watch finished `ok` on that target;
+- **`pruned`**: a Deployment, StatefulSet or HelmRelease that now reads 404,
+  while every Kustomization target of the watch has applied a revision past the
+  failed merge (compare API `ahead`) and isn't `Ready=False`. A 404 while the
+  Kustomization is `Ready=False`, or still at the merge, isn't pruned.
+
+`resolution` is `pruned` if any target was pruned, else `later-ok`. The third
+value, `owner-cleared`, is set by the merger (see [Merger](#merger)). A
+resolution never changes the `rollout:*` label or the comment: they stay as the
+record. A run with an unresolved failure isn't idle.
 
 **`watch_write_mode`** in `config.yaml` is `labels` (on since the R10 shadow run) or `off`. `off`
 records each plan in `triage.watches.planned_actions` and writes nothing, sends no
@@ -1077,14 +1116,17 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
 **One pod, three containers**, so only one of them holds the key:
 
 1. `read` (`postgres`, as `triage_merge`): writes every watch (its targets as
-   ids) and the last week's merges to `gate.json` on a shared `emptyDir`.
+   ids, resolution and action), the last week's merges plus any a failing watch
+   names, and the reverts to `gate.json` on a shared `emptyDir`.
 2. `merge` (`node`, built-ins only, no database login): does the GitHub work
    below and writes `result.json`. It catches its own errors, so a failed run
    still leaves a not-ok result. It logs PR numbers and reason codes, never a
    token or a response body.
-3. `record` (`postgres`, as `triage_merge`): inserts the merge into
-   `triage.merges`, if there is one, and beats through
-   `triage.merger_beat(ok, detail)`. No result, or a failed insert, beats not-ok.
+3. `record` (`postgres`, as `triage_merge`), in one transaction: inserts the
+   merge into `triage.merges`, if there is one; records an owner-cleared
+   resolution, a revert try and a merged revert through the definer functions;
+   and beats through `triage.merger_beat(ok, detail)`. No result, or a failed
+   write, beats not-ok.
 
 `MERGER_DRY_RUN=1` on `merge` reads everything and writes nothing to GitHub.
 
@@ -1109,12 +1151,17 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
 2. **Rails gate**, from the watches ([R10](#r10-post-merge-watch)):
    - A watch still `pending`, or a merge in `triage.merges` with no watch yet,
      stops the run as `in-flight`. So each merge is watched before the next.
-   - For each target, the watch of its latest merge decides. `failed` or
-     `timeout` stops the run as `rollout-failed`, until a later merge's watch on
-     that target is `ok`, or the repo owner removes every `rollout:*` label from
-     the failing PR after the failure. Each label's last event must be the
-     owner's `unlabeled`, and none may be left on it. The owner is read from the
-     repo API on each run. A removal by anyone else changes nothing.
+   - A `failed` or `timeout` watch with no `resolved_at` stops the run as
+     `rollout-failed`. The watcher resolves it (`later-ok` or `pruned`, see
+     [R10](#r10-post-merge-watch)); the merger computes nothing itself.
+   - The manual escape: the repo owner removes every `rollout:*` label from the
+     failing PR after the failure. Each label's last event must be the owner's
+     `unlabeled`, and none may be left on it. The owner is read from the repo
+     API on each run. A removal by anyone else changes nothing. The merger then
+     records `owner-cleared` through `triage.merger_resolve(watch_id)`.
+   - While `rollout-failed`, the run tries [auto-revert](#auto-revert), and
+     considers only the merger's own revert PRs as candidates
+     (`gate-revert-only` for the rest).
 3. **Candidates:** open PRs, oldest first. The latest
    `pr-triage/automerge-eligible` status on the head SHA **created by the triage
    App** must be `success`. A same-context status from anyone else is ignored.
@@ -1134,6 +1181,51 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
 5. **Beat:** `{mode, gate, considered, merged, merged_pr, skipped, refusals,
    drills}`. PR numbers and reason codes only.
 
+### Auto-revert
+
+For each unresolved failed watch, oldest first, the merger opens a revert PR
+only when **all** of these hold:
+
+- the watcher's action (`planned_actions.rollout_action`) is `revert`. Never
+  `fix-forward` or `investigate`;
+- the merge was the merger's: a `triage.merges` row, or GitHub's
+  `merged_by.login` is `<merger_app_slug>[bot]` (covers a merge whose `record`
+  step failed). The PR must read as merged at that SHA;
+- no revert exists for it: no `triage.reverts` row, and no PR (open or closed,
+  since the merge) whose body marker names it;
+- the merged PR isn't itself a revert (path `revert`, a `triage.reverts` row, or
+  a marker in its body);
+- `merge_mode` is `on`, or `test` and the merge was a drill (path `test`, or a
+  drill branch).
+
+It calls GraphQL `revertPullRequest` as the merger App, with GitHub's title
+convention (`Revert "<title>"`) and a body carrying `rollback: revert` and the
+hidden marker `<!-- merger-revert: pr=<n> merge=<sha> -->`. The try goes in
+`triage.reverts` (one row per merge, unique on repo and merge SHA): the revert
+PR, or an error code (`graphql-<type>`, `github-<status>`). An error keeps
+merging stopped and puts `revert-failed` in the beat's `detail.revert`. It's
+tried at most twice per merge, then left. One revert per run.
+
+The revert merges on a **later** run, through the candidate loop, once n8n has
+posted `pr-triage/automerge-eligible` success on it (the [revert
+path](#pr-triageautomerge-eligible)). The merger re-checks the same conditions
+itself: author, a single marker naming a failing watch, its own record or
+`merged_by`, not a revert of a revert, the exact inverse diff, no
+`no-automerge`, and in `test` mode a drill merge with files under
+`drill_paths`. It merges squash on the head SHA and records path `revert`, and
+`merged_at` on the `triage.reverts` row. Expect one n8n poll plus one merger
+run, 15 to 30 minutes, while merging is already stopped.
+
+**Stop rules.**
+
+- After a revert merges, its own merge is watched like any other: the gate is
+  `in-flight` until that watch finishes. Merging resumes only once the original
+  failure resolves (`later-ok` or `pruned`).
+- A revert whose own watch fails gets **no further auto-action**: the gate stays
+  `rollout-failed` and `detail.revert` is `revert-failed`. A person takes over.
+- `detail.revert` is `none`, `revert-opened`, `revert-open`, `revert-merged` or
+  `revert-failed`. The dry run (`MERGER_DRY_RUN=1`) opens nothing.
+
 ### `triage_merge` role and tables
 
 | Object | Privileges |
@@ -1142,13 +1234,23 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
 | `triage.merges` | `SELECT`, `INSERT` |
 | `triage.merges_id_seq` | `USAGE` |
 | function `triage.merger_beat(boolean, jsonb)` | `EXECUTE` |
+| functions `triage.merger_reverts()`, `merger_revert(...)`, `merger_revert_merged(...)`, `merger_resolve(bigint)` | `EXECUTE` |
 
-Nothing else, and no `UPDATE` or `DELETE` anywhere. `merger_beat` is a `SECURITY
-DEFINER` function with a pinned `search_path`. It upserts only the `merger` row
-of `triage.heartbeat`, and moves `last_success` only on an ok run. `PUBLIC`
-can't execute it. `triage.merges` has one row per merge: repo, PR, head SHA,
-merge SHA, path (`class`, `approval` or `test`), when, and `merged_by`, the
-merger App's login.
+Nothing else, and no `UPDATE` or `DELETE` on any table: `triage.reverts` and the
+watch resolution are written only through the definers. Each is `SECURITY
+DEFINER` with a pinned `search_path`, and `PUBLIC` can't execute it:
+
+- `merger_beat` upserts only the `merger` row of `triage.heartbeat`, and moves
+  `last_success` only on an ok run;
+- `merger_reverts` returns the `triage.reverts` rows;
+- `merger_revert` validates its input and upserts one `triage.reverts` row;
+- `merger_revert_merged` sets `merged_at` and the revert's merge SHA;
+- `merger_resolve` sets `owner-cleared` on an unresolved failed watch only.
+
+`triage.merges` has one row per merge: repo, PR, head SHA, merge SHA, path
+(`class`, `approval`, `test` or `revert`), when, and `merged_by`, the merger
+App's login. The workflows' `triage` role can read `triage.merges` and
+`triage.reverts`, for the revert path and the alert's `auto_revert`.
 
 ### Kill switches
 
@@ -1177,6 +1279,8 @@ hand.
 
 **Rollback** is `git revert`: the CronJob, its NetworkPolicy and ExternalSecret
 prune. `triage.merges`, `merger_beat()` and the role stay behind, unused.
+Reverting P9d leaves `triage.reverts`, the resolution columns and the new
+functions unused, and the merger goes back to computing later-ok itself.
 
 ## Upgrades
 

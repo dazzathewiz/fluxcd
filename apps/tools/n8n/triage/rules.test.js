@@ -1039,3 +1039,106 @@ test('config: automerge keys are validated, and no-automerge is never an App lab
   bad('no_automerge_label: "no-automerge"', 'no_automerge_label: "merge"');
   bad('no_automerge_label: "no-automerge"', 'no_automerge_label: "triage:low-risk"');
 });
+
+// ------------------------------------------------------------ the revert path
+
+{
+  const RCONFIG = rules.loadConfig(fs.readFileSync(path.join(__dirname, 'config.yaml'), 'utf8'));
+  const MERGER = 'dtw-pr-merger[bot]';
+  const MSHA = '3'.repeat(40);
+  const FILES = [
+    { filename: 'apps/tools/drill/deploy.yaml', status: 'added', patch: '@@ -0,0 +1,3 @@\n+kind: Deployment\n+metadata:\n+  name: drill' },
+    { filename: 'apps/tools/kustomization.yaml', status: 'modified', patch: '@@ -10,4 +10,5 @@\n - n8n\n - inventory\n-- old\n+- new\n+- drill/deploy.yaml\n \\ No newline at end of file' },
+    { filename: 'apps/tools/drill/b.yaml', previous_filename: 'apps/tools/drill/a.yaml', status: 'renamed' },
+  ];
+  const INVERSE = [
+    { filename: 'apps/tools/drill/deploy.yaml', status: 'removed', patch: '@@ -1,3 +0,0 @@\n-kind: Deployment\n-metadata:\n-  name: drill' },
+    { filename: 'apps/tools/kustomization.yaml', status: 'modified', patch: '@@ -10,5 +10,4 @@\n - n8n\n - inventory\n-- new\n-- drill/deploy.yaml\n+- old\n \\ No newline at end of file' },
+    { filename: 'apps/tools/drill/a.yaml', previous_filename: 'apps/tools/drill/b.yaml', status: 'renamed' },
+  ];
+  const input = (over) => Object.assign({
+    pr: { author: MERGER, body: `Reverts it.\n\nrollback: revert\n${rules.revertMarker(293, MSHA)}`, labels: [], files: INVERSE, files_complete: true },
+    merged: { number: 293, merge_commit_sha: MSHA, merged_by: MERGER, body: 'drill', files: FILES, files_complete: true },
+    merges: [],
+    watches: [{ pr: 293, merge_sha: MSHA, status: 'failed', resolved_at: null, action: 'revert' }],
+  }, over || {});
+  const reason = (i) => rules.revertPathCheck(i, RCONFIG).reason || null;
+  const withPr = (p) => input({ pr: Object.assign({}, input().pr, p) });
+
+  test('revert path: an exact inverse of a failed merger merge is success', () => {
+    assert.deepEqual(rules.revertPathCheck(input(), RCONFIG), { ok: true, marker: { pr: 293, merge_sha: MSHA } });
+    const st = rules.revertStatus(input(), RCONFIG);
+    assert.deepEqual([st.state, st.path, st.description], ['success', 'revert', 'eligible: exact revert of a failed merger merge']);
+    // The merges row alone is enough, with merged_by anyone (P9c recorded it).
+    assert.equal(reason(input({ merges: [{ pr: 293, merge_sha: MSHA, path: 'test' }], merged: Object.assign({}, input().merged, { merged_by: 'x' }) })), null);
+  });
+
+  test('revert path: one extra file or one changed line is not an inverse', () => {
+    assert.equal(reason(withPr({ files: INVERSE.concat([{ filename: 'apps/tools/x.yaml', status: 'added', patch: '@@ -0,0 +1 @@\n+x' }]) })), 'revert-diff');
+    const changed = INVERSE.map((f) => (f.status === 'removed' ? Object.assign({}, f, { patch: f.patch.replace('name: drill', 'name: other') }) : f));
+    assert.equal(reason(withPr({ files: changed })), 'revert-diff');
+    // Moved hunk, swapped status, missing patch, a rename the wrong way round.
+    assert.equal(reason(withPr({ files: [Object.assign({}, INVERSE[0], { patch: INVERSE[0].patch.replace('@@ -1,3', '@@ -2,3') }), INVERSE[1], INVERSE[2]] })), 'revert-diff');
+    assert.equal(reason(withPr({ files: [Object.assign({}, INVERSE[0], { status: 'modified' }), INVERSE[1], INVERSE[2]] })), 'revert-diff');
+    assert.equal(reason(withPr({ files: [Object.assign({}, INVERSE[0], { patch: undefined }), INVERSE[1], INVERSE[2]] })), 'revert-diff');
+    assert.equal(reason(withPr({ files: [INVERSE[0], INVERSE[1], FILES[2]] })), 'revert-diff');
+    // The same lines merely re-ordered inside a change run.
+    const reordered = Object.assign({}, INVERSE[1], { patch: INVERSE[1].patch.replace('-- new\n-- drill/deploy.yaml', '-- drill/deploy.yaml\n-- new') });
+    assert.equal(reason(withPr({ files: [INVERSE[0], reordered, INVERSE[2]] })), 'revert-diff');
+    assert.equal(reason(withPr({ files_complete: false })), 'files-incomplete');
+  });
+
+  test('revert path: the wrong author, no marker, two markers, or no-automerge', () => {
+    assert.equal(reason(withPr({ author: 'someone' })), 'revert-author');
+    assert.equal(reason(withPr({ author: 'dtw-pr-triage[bot]' })), 'revert-author');
+    assert.equal(reason(withPr({ body: 'rollback: revert' })), 'revert-marker');
+    assert.equal(reason(withPr({ body: `${rules.revertMarker(293, MSHA)}\n${rules.revertMarker(294, MSHA)}` })), 'revert-marker');
+    assert.equal(reason(withPr({ labels: ['no-automerge'] })), 'no-automerge');
+    assert.equal(rules.isRevertPr({ user: { login: MERGER }, body: rules.revertMarker(1, MSHA) }, RCONFIG), true);
+    assert.equal(rules.isRevertPr({ user: { login: 'someone' }, body: rules.revertMarker(1, MSHA) }, RCONFIG), false);
+  });
+
+  test('revert path: a forged marker naming a human-merged PR, or a revert of a revert, fails', () => {
+    const human = input({ merged: Object.assign({}, input().merged, { merged_by: 'repo-owner' }) });
+    assert.equal(reason(human), 'revert-merge');
+    // The marker names a different merge than the one read.
+    assert.equal(reason(input({ merged: Object.assign({}, input().merged, { merge_commit_sha: '4'.repeat(40) }) })), 'revert-merge');
+    assert.equal(reason(input({ merged: Object.assign({}, input().merged, { body: rules.revertMarker(290, '5'.repeat(40)) }) })), 'revert-of-revert');
+    assert.equal(reason(input({ merges: [{ pr: 293, merge_sha: MSHA, path: 'revert' }] })), 'revert-of-revert');
+    // Recorded as the merger's, but the PR itself could not be read.
+    assert.equal(reason(input({ merges: [{ pr: 293, merge_sha: MSHA, path: 'test' }], merged: null })), 'files-incomplete');
+  });
+
+  test('revert path: only while the watch is failed or timed out, unresolved, with action revert', () => {
+    const w = (x) => input({ watches: [Object.assign({ pr: 293, merge_sha: MSHA, status: 'failed', resolved_at: null, action: 'revert' }, x)] });
+    assert.equal(reason(w({ status: 'timeout' })), null);
+    for (const x of [{ status: 'ok' }, { status: 'pending' }, { resolved_at: '2026-12-01T00:00:00Z' }, { action: 'fix-forward' }, { action: 'investigate' }, { action: null }]) {
+      assert.equal(reason(w(x)), 'revert-watch', JSON.stringify(x));
+    }
+    assert.equal(reason(input({ watches: [] })), 'revert-watch');
+  });
+
+  test('revert path: revert PRs skip R1-R11 and get only the status from planPublish', () => {
+    const list = { statusCode: 200, headers: {}, body: [
+      { number: 9, draft: false, head: { sha: 'e'.repeat(40) }, created_at: '2026-12-01T00:00:00Z', user: { login: MERGER }, body: rules.revertMarker(293, MSHA) },
+      { number: 8, draft: false, head: { sha: 'f'.repeat(40) }, created_at: '2026-12-01T00:00:00Z', user: { login: 'renovate[bot]' }, body: rules.revertMarker(293, MSHA) },
+    ] };
+    assert.deepEqual(rules.selectPRs([{ repo: 'o/r', response: list }], [], RCONFIG).selected.map((s) => s.number), [8]);
+    const labels = Object.assign({}, RCONFIG, { write_mode: 'labels' });
+    const ctx = { config: labels, healthy: true, patterns: ['/nothing-here/'], app_id: '1', installation_id: '2', revert: input() };
+    const prState = { repo: 'o/r', number: 9, head_sha: 'e'.repeat(40), state: 'open', labels: [], comments: {} };
+    const plan = rules.planPublish(prState, null, null, [], rules.appLoginOf(labels), ctx);
+    assert.equal(plan.action, 'publish');
+    assert.deepEqual(plan.actions, [{ type: 'set_automerge_status', sha: 'e'.repeat(40), state: 'success', context: 'pr-triage/automerge-eligible', description: 'eligible: exact revert of a failed merger merge' }]);
+    assert.equal(plan.verdict, null);
+    assert.equal(plan.revert, 'revert');
+    const again = rules.planPublish(prState, null, { automerge_state: 'success', automerge_description: plan.automerge.description }, [], rules.appLoginOf(labels), ctx);
+    assert.equal(again.outcome, 'up-to-date');
+    const bad = rules.planPublish(prState, null, null, [], rules.appLoginOf(labels), Object.assign({}, ctx, { revert: withPr({ files: INVERSE.slice(1) }) }));
+    assert.equal(bad.actions[0].state, 'failure');
+    assert.equal(bad.actions[0].description, rules.AUTOMERGE_DESCRIPTIONS['revert-diff']);
+    assert.equal(rules.planPublish(prState, null, null, [], rules.appLoginOf(labels), Object.assign({}, ctx, { healthy: false })).reason, 'unhealthy');
+    // Descriptions are fixed and short.
+    for (const k of Object.keys(rules.AUTOMERGE_DESCRIPTIONS)) assert.ok(rules.AUTOMERGE_DESCRIPTIONS[k].length <= 140, k);
+  });
+}
