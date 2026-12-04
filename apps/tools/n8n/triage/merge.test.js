@@ -740,7 +740,7 @@ test('schema: merges is additive, and merger_beat is a definer that upserts only
   assert.match(schema, /CREATE TABLE IF NOT EXISTS triage\.merges \(/);
   assert.match(schema, /CHECK \(path IN \('class', 'approval', 'test'\)\)/);
   // P9d widens it by name: drop and re-add, so it runs twice.
-  assert.match(schema, /ALTER TABLE triage\.merges DROP CONSTRAINT IF EXISTS merges_path_check;\nALTER TABLE triage\.merges ADD CONSTRAINT merges_path_check CHECK \(path IN \('class', 'approval', 'test', 'revert'\)\);/);
+  assert.match(schema, /ALTER TABLE triage\.merges DROP CONSTRAINT IF EXISTS merges_path_check;\nALTER TABLE triage\.merges ADD CONSTRAINT merges_path_check CHECK \(path IN \('class', 'approval', 'test', 'revert', 'package'\)\);/);
   const fn = schema.slice(schema.indexOf('CREATE OR REPLACE FUNCTION triage.merger_beat')).split(/\n\$\$;\n/)[0];
   assert.match(fn, /^CREATE OR REPLACE FUNCTION triage\.merger_beat\(ok boolean, detail jsonb\) RETURNS void\nLANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage\n/);
   assert.deepEqual(fn.match(/\b(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE) [\w.]+/g), ['INSERT INTO triage.heartbeat']);
@@ -781,4 +781,69 @@ test('heartbeat: merger_last_success and merger_stale (30 minutes) in Record las
   const q = beat.nodes.find((n) => n.name === 'Record last success').parameters.query;
   assert.match(q, /\(SELECT last_success FROM triage\.heartbeat WHERE name = 'merger'\) AS merger_last_success,/);
   assert.match(q, /< now\(\) - interval '30 minutes', true\) AS merger_stale,/);
+});
+
+// ------------------------------------------------------ on mode: package path
+
+// tailscale-operator's chart, the one automerge_packages entry, with a success
+// status from the triage App on its head SHA.
+const tsBody = (update, from, to) => `| Package | Type | Update | Change |\n|---|---|---|---|\n| [tailscale-operator](https://example.invalid/tailscale) | HelmChart | ${update} | \`${from}\` → \`${to}\` |\n`;
+const tsPatch = (chart, from, to) => `@@ -24,7 +24,7 @@ spec:\n   chart:\n     spec:\n       chart: ${chart}\n-      version: ${from}\n+      version: ${to}\n       sourceRef:\n`;
+const TS_FILE = 'infrastructure/tailscale/helmrelease.yaml';
+function tailscalePr(n, extra) {
+  return renovatePr(n, Object.assign({
+    labels: [{ name: 'triage:deep-review' }], body: tsBody('minor', '1.104.7', '1.106.3'),
+    files: [{ filename: TS_FILE, status: 'modified', patch: tsPatch('tailscale-operator', '1.104.7', '1.106.3') }],
+  }, extra || {}));
+}
+
+test('package path: a tailscale-operator minor or patch merges, squash, on the head SHA, recorded as path package', async () => {
+  const r = await runWith('on', [tailscalePr(1)]);
+  assert.equal(merged(r), 1);
+  assert.deepEqual(r.puts[0].body, { sha: sha(1), merge_method: 'squash' });
+  assert.equal(r.result.merge.path, 'package');
+  assert.ok(r.logs.includes('merge: PR 1: package path -> 200'), r.logs.join('\n'));
+  const patch = tailscalePr(1, {
+    body: tsBody('patch', '1.106.3', '1.106.4'),
+    files: [{ filename: TS_FILE, status: 'modified', patch: tsPatch('tailscale-operator', '1.106.3', '1.106.4') }],
+  });
+  assert.equal((await runWith('on', [patch])).result.merge.path, 'package');
+});
+
+test('package path: the merger rejects each failing shape even with a success status', async () => {
+  const extraFile = { filename: 'infrastructure/tailscale/kustomization.yaml', status: 'modified', patch: '@@ -1,3 +1,3 @@\n resources:\n-  - a.yaml\n+  - b.yaml\n' };
+  const cases = [
+    ['major', tailscalePr(1, { body: tsBody('major', '1.106.3', '2.0.0'), files: [{ filename: TS_FILE, status: 'modified', patch: tsPatch('tailscale-operator', '1.106.3', '2.0.0') }] }), /package-update|package-change/],
+    ['extra file', tailscalePr(1, { changed_files: 2, files: tailscalePr(1).files.concat(extraFile) }), /package-files/],
+    ['rename', tailscalePr(1, { files: [Object.assign({}, tailscalePr(1).files[0], { status: 'renamed', previous_filename: 'infrastructure/old/helmrelease.yaml' })] }), /package-files/],
+    ['a second changed line', tailscalePr(1, { files: [{ filename: TS_FILE, status: 'modified', patch: `${tsPatch('tailscale-operator', '1.104.7', '1.106.3')}@@ -40,1 +40,1 @@\n-      logging: info\n+      logging: debug\n` }] }), /package-change/],
+    ['a different chart in the same directory', tailscalePr(1, {
+      body: tsBody('minor', '1.0.0', '1.1.0').replace('[tailscale-operator]', '[other-chart]'),
+      files: [{ filename: 'infrastructure/tailscale/other.yaml', status: 'modified', patch: tsPatch('other-chart', '1.0.0', '1.1.0') }],
+    }), /^paths\/no-approval$/],
+    ['no Renovate table', tailscalePr(1, { body: '' }), /package-change/],
+    ['no-automerge', tailscalePr(1, { labels: [{ name: 'triage:deep-review' }, { name: 'no-automerge' }] }), /^no-automerge$/],
+    ['not Renovate', tailscalePr(1, { user: { login: 'someone' } }), /^author\/author\//],
+    ['blocked', tailscalePr(1, { labels: [{ name: 'triage:blocked' }] }), /\/blocked\//],
+    ['draft', tailscalePr(1, { draft: true }), /^draft$/],
+  ];
+  for (const [name, pr, want] of cases) {
+    const r = await runWith('on', [pr]);
+    assert.equal(r.puts.length, 0, name);
+    assert.match(String(skipped(r, 1)), want, name);
+  }
+  // Off and test modes never take the package path.
+  assert.equal((await runWith('test', [tailscalePr(1)])).puts.length, 0);
+  assert.equal((await runWith('off', [tailscalePr(1)])).puts.length, 0);
+});
+
+test('package path: packageReason checks the patch itself, not only the parsed change', () => {
+  const cfg = configFor('on');
+  const pr = tailscalePr(1);
+  const full = { user: pr.user, body: pr.body, changed_files: 1 };
+  assert.deepEqual(m.packageReason(full, pr.files, ['triage:deep-review'], cfg), { entry: cfg.automerge_packages[0], reason: null });
+  const noPatch = [Object.assign({}, pr.files[0], { patch: undefined })];
+  const np = m.packageReason(full, noPatch, [], cfg);
+  assert.ok(!(np.entry && np.reason === null), 'no patch: not provably one version line');
+  assert.equal(m.packageReason(full, pr.files, ['triage:blocked'], cfg).reason, 'blocked');
 });

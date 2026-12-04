@@ -160,7 +160,7 @@ const CONFIG_KEYS = [
   'verdict_labels', 'outcome_labels', 'status_context', 'app_slug',
   'watch_write_mode', 'watch_timeout_min', 'watch_stale_min', 'watch_kustomizations', 'fix_forward_packages',
   'r11_mode', 'drift_ignore',
-  'automerge_context', 'automerge_paths', 'approval_excluded_paths', 'no_automerge_label',
+  'automerge_context', 'automerge_paths', 'approval_excluded_paths', 'no_automerge_label', 'automerge_packages',
   'merge_mode', 'merger_app_slug', 'drill_branch_prefix', 'drill_paths',
 ];
 const UPDATE_TYPES = ['digest', 'pin', 'patch', 'minor', 'major'];
@@ -289,7 +289,7 @@ function loadConfig(text) {
     helm_index: helmIndex,
     r11_mode: r11Mode,
     drift_ignore: loadDriftIgnore(cfg.drift_ignore),
-  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg), loadMerger(cfg));
+  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg));
 }
 
 // The triage-merge CronJob (merge.js). off: no merges; test: only the bot's
@@ -315,7 +315,7 @@ function loadMerger(cfg) {
 // The pr-triage/automerge-eligible status. Paths are repo directory prefixes.
 // no_automerge_label is a person's label: the App never adds or removes it.
 const AUTOMERGE_LABEL = /^[a-z0-9][a-z0-9:._-]{0,49}$/;
-function loadAutomerge(cfg) {
+function loadAutomerge(cfg, helmIndex) {
   const ctx = cfg.automerge_context;
   if (typeof ctx !== 'string' || !STATUS_CONTEXT.test(ctx) || ctx === cfg.status_context) {
     throw new Error('config: automerge_context must be a commit status context other than status_context');
@@ -335,7 +335,42 @@ function loadAutomerge(cfg) {
   if (typeof label !== 'string' || !AUTOMERGE_LABEL.test(label) || managed.includes(label)) {
     throw new Error('config: no_automerge_label must be a label name the App does not manage');
   }
-  return { automerge_context: ctx, automerge_paths: automergePaths, approval_excluded_paths: excluded, no_automerge_label: label };
+  return {
+    automerge_context: ctx, automerge_paths: automergePaths, approval_excluded_paths: excluded, no_automerge_label: label,
+    automerge_packages: loadAutomergePackages(cfg.automerge_packages, helmIndex || {}),
+  };
+}
+
+// The package path's allow-list. Each entry names one package, its datasource,
+// the update types allowed (never major) and the exact files a PR may change.
+const PACKAGE_UPDATE_TYPES = ['digest', 'patch', 'minor'];
+const REPO_FILE = /^(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*\.ya?ml$/;
+function loadAutomergePackages(list, helmIndex) {
+  const seen = new Set();
+  return asList(list).map((e, i) => {
+    const where = `automerge_packages[${i}]`;
+    checkKeys(where, e, ['package', 'datasource', 'update_types', 'files']);
+    checkPackage(where, e.package);
+    if (e.datasource !== 'helm' && e.datasource !== 'docker') throw new Error(`config: ${where} datasource must be helm or docker`);
+    if (e.datasource === 'helm' && !Object.prototype.hasOwnProperty.call(helmIndex, e.package)) {
+      throw new Error(`config: ${where} names chart ${e.package}, which has no helm_index entry`);
+    }
+    const key = `${e.datasource}:${e.package}`;
+    if (seen.has(key)) throw new Error(`config: ${where} repeats ${key}`);
+    seen.add(key);
+    const types = asList(e.update_types);
+    if (types.length === 0 || !types.every((t) => PACKAGE_UPDATE_TYPES.includes(t))) {
+      throw new Error(`config: ${where} update_types must list ${PACKAGE_UPDATE_TYPES.join(', ')} only (majors stay manual)`);
+    }
+    const files = asList(e.files);
+    if (files.length === 0) throw new Error(`config: ${where} files must list at least one file`);
+    files.forEach((f, j) => {
+      if (typeof f !== 'string' || !REPO_FILE.test(f) || f.split('/').some((s) => s === '.' || s === '..')) {
+        throw new Error(`config: ${where} files[${j}] must be a repo-relative YAML file path`);
+      }
+    });
+    return { package: e.package, datasource: e.datasource, update_types: types, files };
+  });
 }
 
 // R10's keys. watch_kustomizations maps a path prefix to the Flux
@@ -2494,6 +2529,10 @@ function headSince(seenShas, headSha, events) {
 //   class:    a Renovate container image update (digest, patch or minor), only
 //             in automerge_paths, that the App published low-risk on this SHA
 //             under the current ruleset;
+//   package:  a Renovate update of one automerge_packages entry, of an update
+//             type that entry allows, changing only that entry's files; not
+//             blocked and not a draft. Posted only once R11 has finished for
+//             this head SHA: while it hasn't, nothing is posted;
 //   approval: merge or merge-watched, last applied by the repo owner after this
 //             head SHA was first recorded, on a PR that is not blocked and
 //             touches no approval_excluded_paths.
@@ -2517,6 +2556,11 @@ const AUTOMERGE_DESCRIPTIONS = {
   'approval-early': 'not eligible: merge label predates this commit',
   blocked: 'not eligible: verdict is blocked',
   'approval-paths': 'not eligible: touches a path that needs a manual merge',
+  package: 'eligible: allowed package update',
+  'package-files': 'not eligible: changes files outside the allowed package files',
+  'package-change': 'not eligible: not exactly one version change of the allowed package',
+  'package-update': 'not eligible: update type not allowed for this package',
+  draft: 'not eligible: draft PR',
 };
 
 // The facts automergeStatus reads from a PR, taken from what the poll already
@@ -2529,10 +2573,44 @@ function automergeFacts(prBody, filesBody, config) {
   return {
     author,
     files: files ? files.map((f) => f.filename) : [],
+    file_items: files ? files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename || null, status: f.status || null })) : [],
     files_complete: !!files && Number.isInteger(pr.changed_files) && pr.changed_files === files.length,
-    changes: ctx.changes.map((c) => ({ kind: c.kind, update: c.update || null })),
+    changes: ctx.changes.map((c) => ({
+      kind: c.kind, update: c.update || null, package: c.package || null, datasource: c.datasource || null, versionOnly: c.versionOnly === true,
+    })),
+    table: (ctx.table || []).map((r) => ({ package: r.package, update: r.update })),
   };
 }
+
+// The package path's shape, from automergeFacts plus the PR's labels. merge.js
+// runs it again on what it reads itself. entry: the automerge_packages entry a
+// change names, or null (not a package-path PR). reason: null when the shape
+// holds, else the first that failed.
+function packagePathReason(facts, config) {
+  const f = facts || {};
+  const changes = Array.isArray(f.changes) ? f.changes : [];
+  const entry = (config.automerge_packages || []).find((e) => changes.some((c) => c && c.package === e.package && c.datasource === e.datasource)) || null;
+  if (!entry) return { entry: null, reason: null };
+  const res = (reason) => ({ entry, reason });
+  if (!config.renovate_logins.includes(f.author)) return res('author');
+  if ((f.labels || []).includes(config.no_automerge_label)) return res('no-automerge');
+  const items = Array.isArray(f.file_items) ? f.file_items : [];
+  if (!f.files_complete || items.length === 0) return res('files-incomplete');
+  const names = [];
+  for (const it of items) names.push(it.filename, ...(it.previous_filename ? [it.previous_filename] : []));
+  if (!names.every((n) => entry.files.includes(n)) || !items.every((it) => it.status === 'modified')) return res('package-files');
+  const c = changes[0];
+  const kind = entry.datasource === 'helm' ? 'chart' : 'image';
+  if (changes.length !== 1 || c.kind !== kind || c.versionOnly !== true || c.package !== entry.package || c.datasource !== entry.datasource) return res('package-change');
+  const table = Array.isArray(f.table) ? f.table : [];
+  if (table.length !== 1 || table[0].package !== entry.package || table[0].update !== c.update) return res('package-change');
+  if (c.update === 'major' || !entry.update_types.includes(c.update)) return res('package-update');
+  return res(null);
+}
+
+// R11 has finished for the head SHA: rendered (any level), or not run because
+// the render failed. pending, none or unknown: not finished.
+const R11_FINISHED = ['done', 'not_run'];
 
 // The later of two timestamps (either may be null).
 function laterOf(a, b) {
@@ -2542,11 +2620,13 @@ function laterOf(a, b) {
 }
 
 //   pr      {head_sha, author, labels: [name], files: [filename], files_complete,
-//            since, head_recorded_at, now}
+//            file_items, changes, table (automergeFacts), draft, since,
+//            head_recorded_at, now}
 //           since: the start of this head SHA's window (headSince);
 //           head_recorded_at: when n8n first recorded this head SHA (null: this run)
 //   triage  {verdict, ruleset, current_ruleset, published_verdict, published_label,
-//            changes: [{kind, update}]}, or null while the head SHA is untriaged
+//            changes: [{kind, update}], r11}, or null while the head SHA is untriaged.
+//           r11: the head SHA's R11 summary (r11Summary), for the package path.
 //   labelEvents the PR's issue events (items, complete)
 //   owner   the repository owner's login, from the repo API
 // Returns {state, description, path, reason}, or null: post nothing.
@@ -2577,8 +2657,18 @@ function automergeStatus(pr, triage, labelEvents, config, owner) {
   })();
   if (!classReason) return out('success', 'class', 'class');
 
+  const pkg = packagePathReason(Object.assign({}, pr, { labels }), config);
+  if (pkg.entry && !pkg.reason) {
+    if (pr.draft) return fail('draft');
+    if (triage.ruleset !== triage.current_ruleset) return fail('ruleset');
+    if (triage.verdict === 'blocked') return fail('blocked');
+    // Fail-closed: no status until R11's result is on the PR.
+    if (!triage.r11 || !R11_FINISHED.includes(triage.r11.state)) return null;
+    return out('success', 'package', 'package');
+  }
+
   const present = config.outcome_labels.filter((n) => labels.includes(n));
-  if (!present.length) return fail(classReason);
+  if (!present.length) return fail(pkg.entry ? pkg.reason : classReason);
   const lastLabeled = (name) => events
     .filter((e) => e && e.event === 'labeled' && e.label && e.label.name === name && e.created_at)
     .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || (a.id || 0) - (b.id || 0))
@@ -2827,10 +2917,11 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
   // pr-triage/automerge-eligible: only once this head SHA's verdict has been
   // published, and set under a human override too.
   const am = ctx.automerge ? automergeStatus(
-    Object.assign({}, ctx.automerge.facts, { head_sha: p.head_sha, labels: p.labels, since: p.since, head_recorded_at: ctx.automerge.head_recorded_at || null, now: ctx.automerge.now || null }),
+    Object.assign({}, ctx.automerge.facts, { head_sha: p.head_sha, labels: p.labels, draft: !!p.draft, since: p.since, head_recorded_at: ctx.automerge.head_recorded_at || null, now: ctx.automerge.now || null }),
     published ? {
       verdict: eff, ruleset: verdict.ruleset, current_ruleset: ctx.automerge.current_ruleset,
       published_verdict: published.verdict, published_label: published.label || null, changes: (ctx.automerge.facts || {}).changes || [],
+      r11: ctx.r11 || null,
     } : null,
     events, config, ctx.automerge.owner) : null;
   const automerge = am ? { state: am.state, context: config.automerge_context, description: am.description } : null;
@@ -3590,7 +3681,7 @@ const RULES_EXPORTS = {
   SEVERITY, STATUS_STATES, LABEL_STYLES, PUBLISH_SKIPS, RUN_PUBLISH, ACTION_TYPES, OUTCOME_LABELS, RATE_LIMIT_URL,
   publishMarker, parseMarker, managedLabels, renderTriageComment, pagedItems, isAppComment, appLoginOf,
   triageComments, findOverride, headSince, planPublish,
-  AUTOMERGE_DESCRIPTIONS, AUTOMERGE_UPDATE_TYPES, automergeFacts, automergeStatus,
+  AUTOMERGE_DESCRIPTIONS, AUTOMERGE_UPDATE_TYPES, automergeFacts, automergeStatus, packagePathReason, PACKAGE_UPDATE_TYPES,
   watchStaleFromConfigLine, WATCH_STATUSES, IMAGE_LINE, WATCH_LABELS, WATCH_LABEL_STYLES, WATCH_ACTIONS, WATCH_ACTION_TYPES, CLUSTER_PATHS,
   clusterPath, allowedClusterPath, patchLines, manifestDocs, kustomizationFor, planWatch, watchReads, revisionSha,
   evaluateWatch, failureKeys, groupFailures, preexistingFailures, mergePreexisting, preexistingCause, sharedMembers,

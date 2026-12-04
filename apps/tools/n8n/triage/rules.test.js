@@ -948,7 +948,7 @@ const TAUTULLI = { filename: 'apps/media/tautulli/deployment.yaml', patch: hunk(
 const chartHunk = (chart, from, to) => `@@ -9,7 +9,7 @@ spec:\n   chart:\n     spec:\n       chart: ${chart}\n-      version: ${from}\n+      version: ${to}\n       sourceRef:\n`;
 // A chart patch under apps/, and the tailscale-operator chart under infrastructure/.
 const APPS_CHART = { filename: 'apps/infrastructure/portainer/app/helmrelease.yaml', patch: chartHunk('portainer', '2.33.1', '2.33.2') };
-const TAILSCALE = { filename: 'infrastructure/tailscale/helmrelease.yaml', patch: chartHunk('tailscale-operator', '1.90.1', '1.90.2') };
+const TAILSCALE = { filename: 'infrastructure/tailscale/helmrelease.yaml', status: 'modified', patch: chartHunk('tailscale-operator', '1.90.1', '1.90.2') };
 
 function amPr(files, o) {
   const opts = o || {};
@@ -972,12 +972,13 @@ test('automerge class path: a low-risk container image update under apps/ is eli
   const g = am([GRAFANA]);
   assert.deepEqual([g.state, g.path, g.description], ['success', 'class', rules.AUTOMERGE_DESCRIPTIONS.class]);
   assert.equal(reason(am([TAUTULLI])), 'success:class', 'a digest-only update');
-  assert.deepEqual(rules.automergeFacts({ user: { login: 'renovate[bot]' }, body: '', changed_files: 1 }, [TAUTULLI], CONFIG).changes, [{ kind: 'image', update: 'digest' }]);
+  assert.deepEqual(rules.automergeFacts({ user: { login: 'renovate[bot]' }, body: '', changed_files: 1 }, [TAUTULLI], CONFIG).changes,
+    [{ kind: 'image', update: 'digest', package: 'linuxserver/tautulli', datasource: 'docker', versionOnly: true }]);
 });
 
 test('automerge class path: each condition fails on its own', () => {
   assert.equal(reason(am([APPS_CHART])), 'failure:kind', 'a low-risk chart patch under apps/');
-  assert.equal(reason(am([TAILSCALE])), 'failure:paths', 'tailscale-operator low-risk in infrastructure/');
+  assert.equal(reason(am([TAILSCALE])), 'failure:package-change', 'tailscale-operator in infrastructure/ with no Renovate table: the package path\'s reason');
   assert.equal(reason(am([GRAFANA], { triage: { verdict: 'review' } })), 'failure:verdict');
   assert.equal(reason(am([GRAFANA], { triage: { ruleset: 'rold.cold' } })), 'failure:ruleset');
   assert.equal(reason(am([GRAFANA], { triage: { published_verdict: null, published_label: null } })), 'failure:not-published', 'not yet published on this SHA');
@@ -1017,6 +1018,104 @@ test('automerge approval path: an owner merge label after the head SHA was recor
   const y = amPr([APPS_CHART], Object.assign({ labels: ['merge'] }, review));
   y.pr.head_recorded_at = null;
   assert.equal(reason(rules.automergeStatus(y.pr, y.triage, [labeled('merge', AM_OWNER, after(5))], CONFIG, AM_OWNER)), 'failure:approval-early');
+});
+
+// The package path: tailscale-operator's chart, the one automerge_packages entry.
+const tsBody = (update, from, to) => `| Package | Type | Update | Change |\n|---|---|---|---|\n| [tailscale-operator](https://example.invalid/tailscale) | HelmChart | ${update} | \`${from}\` → \`${to}\` |\n`;
+const TS_PATH = 'infrastructure/tailscale/helmrelease.yaml';
+const tsFile = (from, to, extra) => Object.assign({ filename: TS_PATH, status: 'modified', patch: chartHunk('tailscale-operator', from, to) }, extra || {});
+const R11_DEEP = { mode: 'on', state: 'done', level: 'deep-review', findings: [], reasons: [], results: [] };
+function pkgStatus(files, o) {
+  const opts = o || {};
+  const body = opts.body === undefined ? tsBody('minor', '1.104.7', '1.106.3') : opts.body;
+  const facts = rules.automergeFacts({ user: { login: opts.author || 'renovate[bot]' }, body, changed_files: files.length }, files, CONFIG);
+  const pr = Object.assign(facts, { head_sha: AM_SHA, labels: opts.labels || ['triage:deep-review'], draft: !!opts.draft, since: null, head_recorded_at: T0, now: after(60) });
+  const triage = Object.assign({
+    verdict: 'deep-review', ruleset: AM_RS, current_ruleset: AM_RS, published_verdict: 'deep-review', published_label: 'triage:deep-review',
+    changes: facts.changes, r11: R11_DEEP,
+  }, opts.triage || {});
+  return rules.automergeStatus(pr, triage, opts.events || [], CONFIG, AM_OWNER);
+}
+const MINOR = [tsFile('1.104.7', '1.106.3')];
+
+test('automerge package path: a tailscale-operator minor or patch with R11 finished is eligible, whatever R11 found', () => {
+  const ok = pkgStatus(MINOR);
+  assert.deepEqual([ok.state, ok.path, ok.description], ['success', 'package', 'eligible: allowed package update']);
+  assert.equal(reason(pkgStatus([tsFile('1.106.3', '1.106.4')], { body: tsBody('patch', '1.106.3', '1.106.4') })), 'success:package', 'patch');
+  assert.equal(reason(pkgStatus(MINOR, { triage: { r11: Object.assign({}, R11_DEEP, { level: 'clean' }), verdict: 'low-risk' } })), 'success:package', 'R11 clean');
+  assert.equal(reason(pkgStatus(MINOR, { triage: { r11: { mode: 'on', state: 'not_run', level: null, reasons: ['pull-failed'] } } })), 'success:package', 'render failed counts as finished');
+  assert.equal(reason(pkgStatus(MINOR, { triage: { verdict: 'review' } })), 'success:package', 'review');
+});
+
+test('automerge package path: no status until R11 has finished for the head SHA', () => {
+  assert.equal(pkgStatus(MINOR, { triage: { r11: { mode: 'on', state: 'pending', level: null } } }), null, 'R11 pending');
+  assert.equal(pkgStatus(MINOR, { triage: { r11: { mode: 'on', state: 'none', level: null } } }), null, 'no R11 result at all');
+  assert.equal(pkgStatus(MINOR, { triage: { r11: null } }), null, 'R11 not read');
+});
+
+test('automerge package path: each failing shape is failure', () => {
+  assert.equal(reason(pkgStatus([tsFile('1.106.3', '2.0.0')], { body: tsBody('major', '1.106.3', '2.0.0') })), 'failure:package-update', 'major');
+  // The table says minor but the entry allows it: a major in the diff still fails.
+  assert.equal(reason(pkgStatus([tsFile('1.106.3', '2.0.0')], { body: tsBody('minor', '1.106.3', '2.0.0') })), 'failure:package-change', 'diff and table disagree');
+  const extra = { filename: 'infrastructure/tailscale/kustomization.yaml', status: 'modified', patch: '@@ -1,3 +1,3 @@\n resources:\n-  - a.yaml\n+  - b.yaml\n' };
+  assert.equal(reason(pkgStatus(MINOR.concat(extra))), 'failure:package-files', 'an extra file');
+  assert.equal(reason(pkgStatus([tsFile('1.104.7', '1.106.3', { status: 'renamed', previous_filename: 'infrastructure/old/helmrelease.yaml' })])), 'failure:package-files', 'a rename from elsewhere');
+  const wide = { filename: TS_PATH, status: 'modified', patch: '@@ -9,8 +9,8 @@ spec:\n   chart:\n     spec:\n       chart: tailscale-operator\n-      version: 1.104.7\n+      version: 1.106.3\n       sourceRef:\n@@ -40,3 +40,3 @@\n-      logging: info\n+      logging: debug\n' };
+  assert.equal(reason(pkgStatus([wide])), 'failure:package-change', 'a second changed line');
+  // A different chart in the same directory: not a package-path PR at all.
+  const other = { filename: 'infrastructure/tailscale/other.yaml', status: 'modified', patch: chartHunk('other-chart', '1.0.0', '1.1.0') };
+  const o = pkgStatus([other], { body: tsBody('minor', '1.0.0', '1.1.0').replace('[tailscale-operator]', '[other-chart]') });
+  assert.equal(o.state, 'failure');
+  assert.notEqual(o.path, 'package');
+  assert.equal(reason(pkgStatus(MINOR, { labels: ['triage:deep-review', 'no-automerge'] })), 'failure:no-automerge');
+  assert.equal(reason(pkgStatus(MINOR, { author: 'a-person' })), 'failure:author', 'not Renovate');
+  assert.equal(reason(pkgStatus(MINOR, { triage: { verdict: 'blocked' } })), 'failure:blocked');
+  assert.equal(reason(pkgStatus(MINOR, { draft: true })), 'failure:draft');
+  assert.equal(reason(pkgStatus(MINOR, { triage: { ruleset: 'rold.cold' } })), 'failure:ruleset');
+  // An owner's merge label doesn't open infrastructure/ through the approval path.
+  assert.equal(reason(pkgStatus([tsFile('1.106.3', '2.0.0')], { body: tsBody('major', '1.106.3', '2.0.0'), labels: ['merge'], events: [labeled('merge', AM_OWNER, after(5))] })), 'failure:approval-paths');
+});
+
+test('automerge package path: planPublish passes the head SHA\'s R11 summary and the draft flag', () => {
+  const facts = rules.automergeFacts({ user: { login: 'renovate[bot]' }, body: tsBody('minor', '1.104.7', '1.106.3'), changed_files: 1 }, MINOR, CONFIG);
+  const prState = { repo: 'owner/fluxcd', number: 318, head_sha: AM_SHA, state: 'open', draft: false, labels: ['triage:deep-review'], repo_labels: ['triage:deep-review'], since: null, comments: { stored_id: null, stored: null, list: [{ statusCode: 200, headers: {}, body: [] }] } };
+  const verdict = { verdict: 'deep-review', reasons: ['R11 rendered chart: deep-review'], ruleset: AM_RS };
+  const publication = { verdict: 'deep-review', label: 'triage:deep-review', ruleset: AM_RS, status_state: 'failure' };
+  const ctx = (r11) => ({
+    config: CONFIG, healthy: true, patterns: ['zz-no-match-zz'], app_id: '1', installation_id: '2', r11,
+    automerge: { facts, owner: AM_OWNER, current_ruleset: AM_RS, head_recorded_at: T0, now: after(60) },
+  });
+  const events = [{ statusCode: 200, headers: {}, body: [] }];
+  const done = rules.planPublish(prState, verdict, publication, events, rules.appLoginOf(CONFIG), ctx(R11_DEEP));
+  assert.deepEqual(done.automerge, { state: 'success', context: CONFIG.automerge_context, description: 'eligible: allowed package update' });
+  const pending = rules.planPublish(prState, verdict, publication, events, rules.appLoginOf(CONFIG), ctx({ mode: 'on', state: 'pending', level: null, findings: [], reasons: [], results: [] }));
+  assert.equal(pending.automerge, null);
+  assert.ok(!pending.actions.some((a) => a.type === 'set_automerge_status'));
+});
+
+test('config: automerge_packages loads as written and rejects bad entries', () => {
+  assert.deepEqual(CONFIG.automerge_packages, [{ package: 'tailscale-operator', datasource: 'helm', update_types: ['minor', 'patch'], files: [TS_PATH] }]);
+  const block = 'update_types: [minor, patch]\n    files: [infrastructure/tailscale/helmrelease.yaml]';
+  assert.equal(CONFIG_TEXT.split(block).length, 2, 'the block is in config.yaml once');
+  const bad = (to) => assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace(block, to)), /config: automerge_packages\[0\]/, to);
+  bad('update_types: [minor, major]\n    files: [infrastructure/tailscale/helmrelease.yaml]');
+  bad('update_types: [pin]\n    files: [infrastructure/tailscale/helmrelease.yaml]');
+  bad('update_types: []\n    files: [infrastructure/tailscale/helmrelease.yaml]');
+  bad('update_types: [minor, patch]\n    files: []');
+  bad('update_types: [minor, patch]\n    files: [/infrastructure/tailscale/helmrelease.yaml]');
+  bad('update_types: [minor, patch]\n    files: [infrastructure/../clusters/home/tailscale.yaml]');
+  bad('update_types: [minor, patch]\n    files: [infrastructure/tailscale/]');
+  bad('update_types: [minor, patch]\n    files: [infrastructure/tailscale/helmrelease.yaml]\n    paths: [apps/]');
+  assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace('  - package: tailscale-operator\n    datasource: helm\n    update_types: [minor, patch]\n    files:', '  - package: no-such-chart\n    datasource: helm\n    update_types: [minor, patch]\n    files:')), /helm_index/);
+});
+
+test('config drift: every automerge_packages file exists and holds that HelmRelease chart', () => {
+  for (const e of CONFIG.automerge_packages) {
+    for (const f of e.files) {
+      const text = fs.readFileSync(path.join(HERE, '..', '..', '..', '..', f), 'utf8');
+      assert.ok(rules.manifestDocs(text).some((d) => d.kind === 'HelmRelease' && d.chart === e.package), `${f} holds HelmRelease chart ${e.package}`);
+    }
+  }
 });
 
 test('automerge descriptions are fixed, short and name nothing', () => {

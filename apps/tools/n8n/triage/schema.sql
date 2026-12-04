@@ -341,9 +341,11 @@ ALTER TABLE triage.watches ADD CONSTRAINT watches_resolution_check
   CHECK ((resolution IS NULL OR resolution IN ('later-ok', 'pruned', 'owner-cleared'))
          AND (resolution IS NULL) = (resolved_at IS NULL));
 
--- The merger merges its own revert PRs on the revert path.
+-- The merger merges its own revert PRs on the revert path, and PRs on the
+-- package path (automerge_packages). Once a 'package' row exists, a narrower
+-- check no longer validates: a revert of 'package' here is fixed forward.
 ALTER TABLE triage.merges DROP CONSTRAINT IF EXISTS merges_path_check;
-ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert'));
+ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert', 'package'));
 
 -- One row per merge the merger tried to revert: at most one revert per merge,
 -- ever. revert_pr is the PR it opened; error the last failure's short code;

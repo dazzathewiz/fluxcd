@@ -187,6 +187,13 @@ automerge_paths: [apps/]
 approval_excluded_paths: [infrastructure/, clusters/, cluster-config/, global/, orchestration/]
 # A person's label: on a PR, the status is failure. The App never sets it.
 no_automerge_label: "no-automerge"
+# Package path: these updates may auto-merge outside automerge_paths, once
+# R11 has finished. Only the files listed; majors never.
+automerge_packages:
+  - package: tailscale-operator
+    datasource: helm
+    update_types: [minor, patch]
+    files: [infrastructure/tailscale/helmrelease.yaml]
 
 # The GitHub App that writes them. Its own label events and comments are
 # the ones by <app_slug>[bot].
@@ -248,7 +255,8 @@ r11_mode: "on"
 fix_forward_packages: [inventree/inventree]
 
 # The triage-merge CronJob. off: merges nothing; test: only the bot's drill
-# PRs; on: PRs eligible on the class or approval path. Quoted like write_mode.
+# PRs; on: PRs eligible on the class, package or approval path. Quoted like
+# write_mode.
 merge_mode: "on"
 # The GitHub App that merges. Its key is in the CronJob's Secret only.
 merger_app_slug: dtw-pr-merger
