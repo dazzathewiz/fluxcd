@@ -263,3 +263,21 @@ merger_app_slug: dtw-pr-merger
 # test mode: the drill PR's branch prefix, and the only paths it may change.
 drill_branch_prefix: "drill/"
 drill_paths: [apps/tools/drill/]
+
+# Local-model review of PRs the rules leave at review. off: nothing queued;
+# shadow: results go to the database only, no GitHub write; on: not built yet.
+# Quoted like write_mode.
+model_mode: "shadow"
+# A later model path merges only a low verdict at or above this confidence.
+model_merge_min_confidence: 0.75
+# The only models whose results count: name and its digest.
+model_allowed:
+  - name: "qwen3.6:35b-a3b"
+    digest: "0ce5ff81f9ffdf89dd8192ca7b5d34cefd8996a875b3aaaaafaf5c4813569eba"
+# Claims per job before it fails; lease minutes; jobs per claim.
+model_max_attempts: 3
+model_lease_min: 30
+model_claim_max: 3
+# Payload caps, in characters: the diff, and the PR body.
+model_diff_max: 6000
+model_body_max: 12000
