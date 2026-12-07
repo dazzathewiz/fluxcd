@@ -76,10 +76,18 @@ function http(n, sc, github, idx) {
   const body = p.sendBody ? JSON.parse(param(p.jsonBody, sc)) : undefined;
   let url = param(p.url, sc);
   const pag = ((p.options || {}).pagination || {}).pagination;
+  // As n8n 2.47.7's HTTP Request node returns it: with fullResponse and the
+  // text response format, the body is in the output property (data unless
+  // set), and there is no body.
+  const resp = (((p.options || {}).response || {}).response) || {};
+  const textProp = resp.fullResponse && resp.responseFormat === 'text' ? resp.outputPropertyName || 'data' : null;
   const pages = [];
   for (let k = 0; ; k++) {
     const r = github(method, url, body, headers, n.name);
-    pages.push({ json: { statusCode: r.statusCode, headers: r.headers || {}, body: r.body }, pairedItem: { item: idx } });
+    const json = textProp
+      ? { statusCode: r.statusCode, headers: r.headers || {}, [textProp]: typeof r.body === 'string' ? r.body : JSON.stringify(r.body) }
+      : { statusCode: r.statusCode, headers: r.headers || {}, body: r.body };
+    pages.push({ json, pairedItem: { item: idx } });
     if (!pag) break;
     const psc = Object.assign({}, sc, { $response: { statusCode: r.statusCode, headers: r.headers || {}, body: r.body } });
     if (param(pag.completeExpression, psc)) break;
@@ -162,8 +170,16 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
         .map((w) => ({ repo: w.repo, pr: w.pr, merge_sha: w.merge_sha, status: w.status, resolved_at: w.resolved_at || null, action: w.action || null })),
       app_id: db.config['github-app-id'] || null, installation_id: db.config['github-app-installation-id'] || null,
       model_results: modelResultsAwaiting(db),
+      model_missing: modelMissing(db, current),
     },
   };
+}
+
+// Start run's model_missing: current verdicts at review whose head has no
+// pending, claimed or done job.
+function modelMissing(db, current) {
+  return Object.keys(current).filter((k) => current[k].verdict === 'review'
+    && !(db.model_jobs || []).some((j) => keyOf(j) === k && ['pending', 'claimed', 'done'].includes(j.status))).sort();
 }
 
 // ------------------------------------------------------------ the model queue
@@ -188,21 +204,24 @@ function modelResultsAwaiting(db) {
 // outcomes, supersede, enqueue. No lease clock here, so no fail step.
 function modelQueueSync(db, sync) {
   db.model_syncs.push(sync);
+  const n = { outcomes: 0, superseded: 0, enqueued: 0, failed: 0 };
   for (const o of sync.outcomes || []) {
     const r = db.model_results.find((x) => x.id === o.id);
-    if (r && r.outcome == null) r.outcome = o.outcome;
+    if (r && r.outcome == null && ['merge', 'escalate'].includes(o.outcome)) { r.outcome = o.outcome; n.outcomes++; }
   }
   for (const j of db.model_jobs) {
     if (!['pending', 'claimed'].includes(j.status)) continue;
     const listed = (sync.listed || []).find((l) => l.repo === j.repo);
     const gone = listed && !listed.open.includes(j.pr);
     const moved = (sync.seen || []).some((s) => s.repo === j.repo && s.pr === j.pr && (s.head_sha !== j.head_sha || (s.known && s.payload_sha !== j.payload_sha)));
-    if (gone || moved) j.status = 'superseded';
+    if (gone || moved) { j.status = 'superseded'; n.superseded++; }
   }
   for (const e of sync.enqueue || []) {
     if (db.model_jobs.some((x) => x.repo === e.repo && x.pr === e.pr && x.head_sha === e.head_sha && x.payload_sha === e.payload_sha)) continue;
     db.model_jobs.push(Object.assign({ id: db.model_jobs.length + 1, status: 'pending', attempts: 0 }, e));
+    n.enqueued++;
   }
+  return n;
 }
 
 // The Renders node's SQL, for one PR read URLs item: the head SHA's requests,
@@ -307,6 +326,7 @@ async function runPoll(opts) {
     const n = nodeOf(POLL, name);
     const items = [];
     input.forEach((it, i) => items.push(...http(n, scope(out, it.json, i), github, i)));
+    if (opts.reshape && opts.reshape[name]) items.forEach((it) => { it.json = opts.reshape[name](it.json); });
     out[name] = items;
     return items;
   };
@@ -434,9 +454,10 @@ async function runPoll(opts) {
   out['Model queue only'] = modelItems;
   assert.deepEqual(next(POLL, 'Model queue only'), ['Record model queue']);
   for (const it of modelItems) {
-    const [syncJson, tries] = param(nodeOf(POLL, 'Record model queue').parameters.options.queryReplacement, scope(out, it.json, 0));
+    const [syncJson, tries, countsJson] = param(nodeOf(POLL, 'Record model queue').parameters.options.queryReplacement, scope(out, it.json, 0));
     assert.equal(tries, it.json.max_attempts);
-    modelQueueSync(db, JSON.parse(syncJson));
+    const synced = modelQueueSync(db, JSON.parse(syncJson));
+    db.heartbeat['model-queue'] = { last_success: iso(db.clock), checked: iso(db.clock), detail: Object.assign(JSON.parse(countsJson), { synced }) };
   }
   // Finish run
   const [runId, , ok, etags, mode, healthy, driftJson] = param(nodeOf(POLL, 'Finish run').parameters.options.queryReplacement, scope(out, runItem, 0));
@@ -453,4 +474,4 @@ async function runPoll(opts) {
   return { run: start.run, runItem, plans: plans.map((p) => p.json.plan), calls, alerts, out };
 }
 
-module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelQueueSync };
+module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelMissing, modelQueueSync };

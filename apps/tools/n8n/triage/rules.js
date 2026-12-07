@@ -3860,6 +3860,37 @@ function modelOutcome(result, job, cfg, prState) {
   return 'merge';
 }
 
+// Which open PRs' diffs a poll reads for the queue (model_mode shadow or on).
+// The heads selectPRs picked come first. The rest of per_run_cap goes to
+// catch-up: open, non-draft Renovate PRs whose head is in missing (Start run's
+// model_missing: at review, with no pending, claimed or done job), oldest
+// first. The PR read URLs node makes the same choice from the same inputs; the
+// Triage node uses a diff only for a head chosen here.
+//   lists     as selectPRs takes them: [{repo, response}]
+//   selected  selectPRs(...).selected
+//   missing   ["repo#pr@head_sha"]
+// Returns {diff, catch_up, deferred}: the heads to read a diff for, the
+// catch-up heads among them, and the catch-up heads left for a later run.
+function modelReads(lists, selected, missing, config) {
+  if (config.model_mode === 'off') return { diff: [], catch_up: [], deferred: [] };
+  const picked = new Set((selected || []).map((s) => `${s.repo}#${s.number}@${s.head_sha}`));
+  const want = new Set(Array.isArray(missing) ? missing : []);
+  const open = [];
+  for (const l of lists || []) {
+    const r = l.response || {};
+    if (r.statusCode !== 200 || !Array.isArray(r.body)) continue;
+    for (const pr of r.body) {
+      if (!pr || pr.draft || !pr.user || !pr.head || !config.renovate_logins.includes(pr.user.login)) continue;
+      open.push({ key: `${l.repo}#${pr.number}@${pr.head.sha}`, number: pr.number, created_at: pr.created_at });
+    }
+  }
+  open.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.number - b.number);
+  const fresh = open.filter((o) => picked.has(o.key)).map((o) => o.key);
+  const behind = open.filter((o) => !picked.has(o.key) && want.has(o.key)).map((o) => o.key);
+  const room = Math.max(0, config.per_run_cap - picked.size);
+  return { diff: fresh.concat(behind.slice(0, room)), catch_up: behind.slice(0, room), deferred: behind.slice(room) };
+}
+
 // One poll's queue work (model_mode shadow or on), for triage.model_queue_sync.
 //   prs       per open PR read this run: {repo, number, head_sha, draft,
 //             user_login, title, body, files (array | null), diff (string |
@@ -3921,7 +3952,7 @@ const RULES_EXPORTS = {
   DRIFT_SECTIONS, DRIFT_KINDS, DRIFT_FILES, deriveRenovateRules, compareRules, renovateRuleKey, rulesDriftLine, rulesFileUrl, touchesRules,
   rulesDriftForPr, planRulesDrift,
   MODEL_MODES, MODEL_VERDICTS, MODEL_OUTCOMES, MODEL_REJECTS, loadModel, buildModelPayload, stripRenovateTable, normMd,
-  validateModelResult, modelOutcome, planModelQueue,
+  validateModelResult, modelOutcome, modelReads, planModelQueue,
 };
 
 if (typeof module !== 'undefined' && module.exports && typeof $input === 'undefined') {
