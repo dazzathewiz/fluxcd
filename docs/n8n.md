@@ -1350,6 +1350,7 @@ open PRs it read to `planModelQueue` in `rules.js`, and one call to
   section, without HTML comments, cut at `model_body_max`, then without
   Renovate's update table. A package with `dependants` gets their checks
   appended under `DEPENDANTS:`.
+- **Caps:** diff 15,000 and body 30,000 characters (the benchmark's were 6,000 and 12,000; `loadModel` allows 60,000 together); the larger caps are tested in shadow.
 - **Catch up** on an open `review` head with no pending, claimed or done job: its diff is read in what `per_run_cap` leaves after the new heads, oldest first (`modelReads`); its plan is what a run with the model off plans, and a head the cap leaves over clears its repo's list ETag. Each run's counts go in the `model-queue` heartbeat row.
 - **Supersede** an open job whose PR left an open list that was read, whose
   head moved, or whose head is no longer queued with that payload (new verdict,

@@ -37,7 +37,7 @@ test('config: model_mode is shadow, quoted, with the values the plan sets', () =
   assert.equal(CONFIG.model_mode, 'shadow');
   assert.equal(CONFIG.model_merge_min_confidence, 0.75);
   assert.deepEqual(CONFIG.model_allowed, [{ name: 'qwen3.6:35b-a3b', digest: '0ce5ff81f9ffdf89dd8192ca7b5d34cefd8996a875b3aaaaafaf5c4813569eba' }]);
-  assert.deepEqual([CONFIG.model_max_attempts, CONFIG.model_lease_min, CONFIG.model_claim_max, CONFIG.model_diff_max, CONFIG.model_body_max], [3, 30, 3, 6000, 12000]);
+  assert.deepEqual([CONFIG.model_max_attempts, CONFIG.model_lease_min, CONFIG.model_claim_max, CONFIG.model_diff_max, CONFIG.model_body_max], [3, 30, 3, 15000, 30000]);
 });
 
 test('config: model_mode on is rejected (not built yet), and so is anything else', () => {
@@ -59,9 +59,13 @@ test('config: confidence in (0, 1], integer bounds, model entries checked', () =
     ['model_claim_max', 'model_claim_max: "3"', /model_claim_max must be an integer/],
     ['model_diff_max', 'model_diff_max: 0', /model_diff_max/],
     ['model_body_max', 'model_body_max: -1', /model_body_max/],
+    ['model_body_max', 'model_body_max: 45001', /model_diff_max \+ model_body_max must be at most 60000 \(is 60001\)/],
+    ['model_diff_max', 'model_diff_max: 50000', /model_diff_max \+ model_body_max must be at most 60000/],
   ];
   for (const [key, line, err] of bad) assert.throws(() => rules.loadConfig(withLine(CONFIG_TEXT, key, line)), err, line);
   assert.equal(rules.loadConfig(withLine(CONFIG_TEXT, 'model_merge_min_confidence', 'model_merge_min_confidence: 1')).model_merge_min_confidence, 1);
+  const atLimit = rules.loadConfig(withLine(CONFIG_TEXT, 'model_body_max', 'model_body_max: 45000'));
+  assert.equal(atLimit.model_diff_max + atLimit.model_body_max, 60000, 'the sum may reach 60000');
   assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace(/digest: "0ce5[0-9a-f]+"/, 'digest: "ABC"')), /digest must be 64 lowercase hex/);
   assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace('    digest: "0ce5', '    tag: x\n    digest: "0ce5')), /model_allowed\[0\] has unknown key\(s\) tag/);
   const none = CONFIG_TEXT.replace(/model_allowed:\n {2}- name: .*\n {4}digest: .*\n/, 'model_allowed: []\n');
@@ -71,9 +75,12 @@ test('config: confidence in (0, 1], integer bounds, model entries checked', () =
 
 // ------------------------------------------------------------ payload
 
+// The benchmark's own caps, so the recorded packet does not depend on config.yaml.
+const BENCH_CAPS = { model_diff_max: 6000, model_body_max: 12000 };
+
 test('payload: byte for byte the recorded benchmark packet (PR 203, Renovate table stripped)', () => {
   const p = FX.pr203;
-  const b = rules.buildModelPayload({ title: p.title }, p.files.map((filename) => ({ filename })), p.diff, p.body, [], CONFIG);
+  const b = rules.buildModelPayload({ title: p.title }, p.files.map((filename) => ({ filename })), p.diff, p.body, [], BENCH_CAPS);
   assert.equal(b.payload, p.expected);
   assert.equal(b.payload_sha, sha256(p.expected));
   assert.equal(b.truncated, false);
@@ -93,6 +100,32 @@ test('payload: cuts count code points, as the benchmark does, and mark truncated
   assert.ok(cutDiff.payload.includes(`DIFF:\n${p.diff.slice(0, 100)}\n\nPR BODY`));
   const cutBody = rules.buildModelPayload({ title: p.title }, p.files, p.diff, p.body, [], { model_diff_max: 6000, model_body_max: 500 });
   assert.equal(cutBody.truncated, true);
+});
+
+test('payload: under config.yaml, a body up to 30000 and a diff up to 15000 are not cut', () => {
+  const p = FX.pr203;
+  const run = (diff, body) => rules.buildModelPayload({ title: p.title }, p.files, diff, body, [], CONFIG);
+  // Past the benchmark caps (12000 and 6000), inside the new ones.
+  for (const n of [12001, 20000, 30000]) {
+    const body = 'n'.repeat(n);
+    const b = run(p.diff.slice(0, 100), body);
+    assert.equal(b.truncated, false, `body ${n}`);
+    assert.ok(b.payload.endsWith(`\n${body}`), `body ${n} whole`);
+  }
+  for (const n of [6001, 10000, 15000]) {
+    const diff = 'd'.repeat(n);
+    const b = run(diff, 'notes');
+    assert.equal(b.truncated, false, `diff ${n}`);
+    assert.ok(b.payload.includes(`DIFF:\n${diff}\n\nPR BODY`), `diff ${n} whole`);
+  }
+  // Past the new caps: cut at them, and marked.
+  const longBody = run('d', 'n'.repeat(30001));
+  assert.equal(longBody.truncated, true);
+  assert.ok(longBody.payload.endsWith(`\n${'n'.repeat(30000)}`));
+  assert.ok(!longBody.payload.includes('n'.repeat(30001)));
+  const longDiff = run('d'.repeat(15001), 'notes');
+  assert.equal(longDiff.truncated, true);
+  assert.ok(longDiff.payload.includes(`DIFF:\n${'d'.repeat(15000)}\n\nPR BODY`));
 });
 
 test('payload: DEPENDANTS only for a package that has them; null with no release-note text', () => {

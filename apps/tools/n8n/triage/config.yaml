@@ -279,5 +279,5 @@ model_max_attempts: 3
 model_lease_min: 30
 model_claim_max: 3
 # Payload caps, in characters: the diff, and the PR body.
-model_diff_max: 6000
-model_body_max: 12000
+model_diff_max: 15000
+model_body_max: 30000
