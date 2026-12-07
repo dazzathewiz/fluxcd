@@ -264,6 +264,61 @@ test('planModelQueue: queues a Renovate PR at review that has release notes; off
   assert.deepEqual(r.outcomes, [{ id: 1, outcome: 'merge' }]);
 });
 
+// Open PRs for modelReads and the PR read URLs node: number, head, author,
+// created_at (older first by day), draft.
+const listPr = (n, head, o) => Object.assign({
+  number: n, url: `https://api.github.com/repos/o/r/pulls/${n}`, issue_url: `https://api.github.com/repos/o/r/issues/${n}`,
+  draft: false, user: { login: 'renovate[bot]' }, head: { sha: head, ref: `renovate/x-${n}` }, body: '',
+  created_at: `2026-11-${String(n % 28 + 1).padStart(2, '0')}T00:00:00Z`,
+  base: { repo: { full_name: 'o/r', url: 'https://api.github.com/repos/o/r', owner: { login: 'owner' } } },
+}, o || {});
+
+test('modelReads: new heads first, then catch-up heads oldest first in what per_run_cap leaves; off reads none', () => {
+  const cap3 = Object.assign({}, CONFIG, { per_run_cap: 3 });
+  const prs = [listPr(5, SHA('5')), listPr(1, SHA('1')), listPr(2, SHA('2')), listPr(3, SHA('3'), { user: { login: 'someone' } }),
+    listPr(4, SHA('4'), { draft: true }), listPr(6, SHA('6'))];
+  const lists = [{ repo: 'o/r', response: { statusCode: 200, headers: {}, body: prs } }];
+  const k = (n) => `o/r#${n}@${SHA(String(n))}`;
+  // 3 and 6 are new heads; 1, 2, 4 (a draft) and 5 have a review verdict and no job.
+  const picked = rules.selectPRs(lists, [k(1), k(2), k(4), k(5)], cap3);
+  assert.deepEqual(picked.selected.map((s) => s.number), [3, 6]);
+  const r = rules.modelReads(lists, picked.selected, [k(1), k(2), k(4), k(5)], cap3);
+  // 3 isn't Renovate's, so no diff, but it takes a slot: one is left, for 1.
+  assert.deepEqual(r, { diff: [k(6), k(1)], catch_up: [k(1)], deferred: [k(2), k(5)] });
+  // A full cap of new heads leaves no catch-up; a 304 list lists nothing.
+  const full = rules.modelReads(lists, picked.selected, [k(1)], Object.assign({}, cap3, { per_run_cap: 2 }));
+  assert.deepEqual(full, { diff: [k(6)], catch_up: [], deferred: [k(1)] });
+  assert.deepEqual(rules.modelReads([{ repo: 'o/r', response: { statusCode: 304 } }], [], [k(1)], cap3), { diff: [], catch_up: [], deferred: [] });
+  const off = rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"'));
+  assert.deepEqual(rules.modelReads(lists, picked.selected, [k(1)], off), { diff: [], catch_up: [], deferred: [] });
+});
+
+test('PR read URLs: asks for a diff for exactly the heads modelReads picks, across caps and modes', () => {
+  const node = h.nodeOf(h.POLL, 'PR read URLs');
+  const prs = [listPr(5, SHA('5')), listPr(1, SHA('1')), listPr(2, SHA('2')), listPr(3, SHA('3'), { user: { login: 'someone' } }),
+    listPr(4, SHA('4'), { draft: true }), listPr(6, SHA('6')),
+    listPr(7, SHA('7'), { user: { login: `${CONFIG.merger_app_slug}[bot]` }, body: `<!-- merger-revert: pr=9 merge=${SHA('e')} -->` })];
+  const k = (n) => `o/r#${n}@${SHA(String(n))}`;
+  const seen = [k(1), k(2), k(4), k(5)];
+  for (const [cap, mode] of [[3, 'shadow'], [2, 'shadow'], [10, 'shadow'], [1, 'shadow'], [10, 'off']]) {
+    let text = withLine(withLine(CONFIG_TEXT, 'per_run_cap', `per_run_cap: ${cap}`), 'model_mode', `model_mode: "${mode}"`);
+    text = withLine(text, 'repos', 'repos: ["o/r"]');
+    const cfg = rules.loadConfig(text);
+    const list = { statusCode: 200, headers: {}, body: prs };
+    const out = {
+      'Start run': [{ json: { repo: 'o/r', seen, model_missing: seen, config_body: text, publications: {} } }],
+      'List PRs': [{ json: list }],
+      'Get PR': prs.map((p, i) => ({ json: { statusCode: 200, headers: {}, body: p }, pairedItem: { item: i } })),
+    };
+    const items = h.code(node, out, out['Get PR'], 0);
+    const asked = items.filter((it) => it.json.diff_url !== 'https://api.github.com/rate_limit').map((it) => it.json.key);
+    const lists = [{ repo: 'o/r', response: list }];
+    const want = rules.modelReads(lists, rules.selectPRs(lists, seen, cfg).selected, seen, cfg).diff;
+    assert.deepEqual(asked.slice().sort(), want.slice().sort(), `cap ${cap}, ${mode}`);
+    for (const it of items) if (want.includes(it.json.key)) assert.equal(it.json.diff_url, prs.find((p) => it.json.key.startsWith(`o/r#${p.number}@`)).url);
+  }
+});
+
 // ------------------------------------------------------------ the hook workflow
 
 const hookNode = (name) => h.nodeOf(HOOK, name);
@@ -404,7 +459,7 @@ const DIFF = 'diff --git a/apps/tools/inventory/deployment.yaml b/apps/tools/inv
 
 // GitHub, read-only: one open Renovate PR (the inventree fixture, with
 // release notes), served as JSON or, with the diff Accept header, as a diff.
-function fakeGithub() {
+function fakeGithub(extra) {
   const f = INV.facts;
   const n = f.pr.number;
   const pr = {
@@ -418,6 +473,8 @@ function fakeGithub() {
     requests.push({ method, url, accept: headers.Accept });
     const p = new URL(url).pathname.replace(`/repos/${REPO}`, '');
     if (url === 'https://api.github.com/rate_limit') return { statusCode: 200, headers: {}, body: {} };
+    const x = extra ? extra(method, url, body, headers, p) : null;
+    if (x) return x;
     if (p === '/issues') return { statusCode: 200, headers: {}, body: [{ title: 'Dependency Dashboard', html_url: f.dashboard.url, body: f.dashboard.body, updated_at: 'x' }] };
     if (p === '/labels') return { statusCode: 200, headers: {}, body: [] };
     if (p === '/pulls') return { statusCode: 200, headers: { etag: '"l"' }, body: [pr] };
@@ -430,11 +487,71 @@ function fakeGithub() {
   return { github, requests, pr };
 }
 
-function poll(db, configText) {
-  const gh = fakeGithub();
-  const external = async (o) => INV.http[o.url] || { statusCode: 404, headers: {}, body: '' };
-  return h.runPoll({ db, github: gh.github, repo: REPO, ruleset: 'r1.c1', config: configText, config_sha: 'c1', patterns: ['/example-private-term/'], external })
+function poll(db, configText, o) {
+  const gh = (o && o.gh) || fakeGithub();
+  const external = async (q) => INV.http[q.url] || { statusCode: 404, headers: {}, body: '' };
+  return h.runPoll(Object.assign({ db, github: gh.github, repo: REPO, ruleset: 'r1.c1', config: configText, config_sha: 'c1', patterns: ['/example-private-term/'], external }, o || {}))
     .then((r) => Object.assign(r, { requests: gh.requests, pr: gh.pr }));
+}
+
+// fakeGithub, writable by the App: labels, comments and statuses are kept, so
+// a later run finds its earlier writes and plans up-to-date.
+function writableGithub(db) {
+  const app = { id: 4242, slug: CONFIG.app_slug };
+  const login = `${app.slug}[bot]`;
+  const st = { repoLabels: [], comments: {}, next: 5000, statuses: {}, events: [] };
+  let seq = 0;
+  let gh = null;
+  const n = INV.facts.pr.number;
+  const ok = (code, body) => ({ statusCode: code, headers: {}, body });
+  const names = () => gh.pr.labels.map((l) => l.name);
+  const setLabels = (list) => { gh.pr.labels = list.map((name) => ({ name })); };
+  const event = (ev, name) => st.events.push({ id: 100000 + (++seq), event: ev, label: { name }, actor: { login }, created_at: h.iso(db.clock + seq * 1000) });
+  const extra = (method, url, body, headers, p) => {
+    let m;
+    if (method === 'GET' && url === 'https://api.github.com/app') return ok(200, { id: app.id, slug: app.slug });
+    if (method === 'POST' && /^\/app\/installations\/\d+\/access_tokens$/.test(p)) return ok(201, { token: 'inst-token-1', expires_at: 'x' });
+    if (p === '/labels' && method === 'GET') return ok(200, st.repoLabels.map((name) => ({ name })));
+    if (p === '/labels' && method === 'POST') { st.repoLabels.push(body.name); return ok(201, { name: body.name }); }
+    if (method === 'GET' && (m = p.match(/^\/labels\/(.+)$/))) {
+      const name = decodeURIComponent(m[1]);
+      return st.repoLabels.includes(name) ? ok(200, { name }) : ok(404, {});
+    }
+    if (p === `/issues/${n}/events`) return ok(200, st.events);
+    if (p === `/issues/${n}/comments` && method === 'GET') return ok(200, Object.values(st.comments));
+    if (p === `/issues/${n}/comments` && method === 'POST') {
+      const c = { id: st.next++, body: body.body, user: { login }, performed_via_github_app: { id: app.id, slug: app.slug } };
+      st.comments[c.id] = c;
+      return ok(201, c);
+    }
+    if ((m = p.match(/^\/issues\/comments\/(\d+)$/))) {
+      const c = st.comments[m[1]];
+      if (!c) return ok(404, {});
+      if (method === 'PATCH') c.body = body.body;
+      return ok(200, JSON.parse(JSON.stringify(c)));
+    }
+    if (p === `/issues/${n}/labels` && method === 'POST') {
+      for (const name of body.labels) if (!names().includes(name)) { setLabels(names().concat(name)); event('labeled', name); }
+      return ok(200, gh.pr.labels);
+    }
+    if (method === 'DELETE' && (m = p.match(/^\/issues\/\d+\/labels\/(.+)$/))) {
+      const name = decodeURIComponent(m[1]);
+      if (!names().includes(name)) return ok(404, {});
+      setLabels(names().filter((x) => x !== name));
+      event('unlabeled', name);
+      return ok(200, gh.pr.labels);
+    }
+    if (method === 'POST' && (m = p.match(/^\/statuses\/([0-9a-f]{40})$/))) {
+      (st.statuses[m[1]] = st.statuses[m[1]] || []).unshift(Object.assign({ creator: { login } }, body));
+      return ok(201, body);
+    }
+    if (method === 'GET' && (m = p.match(/^\/commits\/([0-9a-f]{40})\/statuses$/))) return ok(200, st.statuses[m[1]] || []);
+    return null;
+  };
+  gh = fakeGithub(extra);
+  // What anyone looking at the PR sees: its labels, the App's comments, the statuses.
+  gh.visible = () => JSON.parse(JSON.stringify({ labels: gh.pr.labels, comments: st.comments, statuses: st.statuses }));
+  return gh;
 }
 
 // Model rows for the PR's head: a done job with a valid low result awaiting
@@ -484,21 +601,117 @@ test('poll: the model rows and model_mode change no GitHub plan and no GitHub re
   assert.deepEqual(dbB.model_results.map((r) => r.outcome), ['merge', null], 'outcome on the finished result only');
 });
 
-test('poll: a second run with the same results plans the same and queues nothing new', async () => {
+test('poll: a second run with the same results plans the same, reads no diff and queues nothing new', async () => {
   const shadowText = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"');
   const db = h.newDb();
   const first = await poll(db, shadowText);
   const second = await poll(db, shadowText);
   assert.deepEqual(second.plans.map((p) => p.actions), first.plans.map((p) => p.actions));
   assert.equal(db.model_jobs.length, 1);
-  assert.deepEqual(db.model_syncs[1].enqueue.map((e) => e.payload_sha), [db.model_jobs[0].payload_sha]);
+  // The head has a pending job, so it is neither new nor missing: no diff read.
+  assert.deepEqual(second.requests.filter((q) => q.accept === 'application/vnd.github.diff').map((q) => q.url), ['https://api.github.com/rate_limit']);
+  assert.deepEqual(db.model_syncs[1].enqueue, []);
+  assert.deepEqual([second.runItem.model_enqueued, second.runItem.model_unknown], [0, 0]);
+  assert.deepEqual(db.heartbeat['model-queue'].detail, { run_id: 2, enqueued: 0, unknown: 0, catch_up: 0, deferred: 0, synced: { outcomes: 0, superseded: 0, enqueued: 0, failed: 0 } });
 });
 
-test('poll: Record model queue calls only triage.model_queue_sync, above Finish run', () => {
+// Execution 10792 (run 2054): the diff came back in data, body was undefined,
+// and nothing was queued. The harness now returns what n8n returns.
+test('poll: the PR diff item is {statusCode, headers, data} as n8n returns it, and that shape queues the job', async () => {
+  const db = h.newDb();
+  const r = await poll(db, withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"'));
+  const item = r.out['PR diff'][0].json;
+  assert.deepEqual(Object.keys(item).sort(), ['data', 'headers', 'statusCode']);
+  assert.equal(item.data, DIFF);
+  assert.equal(db.model_jobs.length, 1);
+  assert.equal(db.model_jobs[0].status, 'pending');
+  assert.ok(db.model_jobs[0].payload.includes('+        image: inventree/inventree:1.7.2'), 'the diff is in the payload');
+  assert.deepEqual([r.runItem.model_enqueued, r.runItem.model_unknown], [1, 0]);
+  assert.equal(db.model_syncs[0].seen[0].known, true);
+});
+
+test('poll: a PR diff whose data is not a string gives known false and no job, and is not retried', async () => {
+  for (const data of [{ diff: DIFF }, null, 42, undefined]) {
+    const db = h.newDb();
+    const reshape = { 'PR diff': (j) => (j.statusCode === 200 && j.data === DIFF ? { statusCode: 200, headers: {}, data } : j) };
+    const r = await poll(db, withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"'), { reshape });
+    assert.equal(db.model_jobs.length, 0, String(data));
+    assert.deepEqual(db.model_syncs[0].seen.map((x) => x.known), [false]);
+    assert.deepEqual([r.runItem.model_enqueued, r.runItem.model_unknown], [0, 1]);
+    assert.equal(r.runItem.list_etags[REPO], '"l"', 'a 200 that gave nothing usable keeps the ETag');
+  }
+  // A 502 is retried: the repo's list ETag is cleared so the next run reads it again.
+  const db = h.newDb();
+  const r = await poll(db, withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"'), { reshape: { 'PR diff': (j) => (j.data === DIFF ? { statusCode: 502, headers: {}, data: '' } : j) } });
+  assert.equal(db.model_jobs.length, 0);
+  assert.equal(r.runItem.list_etags[REPO], null);
+});
+
+// A head triaged at review before this fix has no job. A later run reads its
+// diff as catch-up, and must plan exactly what a run with the model off plans.
+test('poll: a catch-up read changes no label, comment or status; its plan is up-to-date, as with the model off', async () => {
+  const labels = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "labels"');
+  const labelsOff = withLine(labels, 'model_mode', 'model_mode: "off"');
+  const db = h.newDb();
+  db.config = { 'github-app-id': '4242', 'github-app-installation-id': '77' };
+  const gh = writableGithub(db);
+  const run = async (text) => {
+    const from = gh.requests.length;
+    const r = await poll(db, text, { gh });
+    r.mine = gh.requests.slice(from);
+    r.writes = r.mine.filter((q) => q.method !== 'GET');
+    return r;
+  };
+  // Triaged and published with the model off, until a run writes nothing.
+  const first = await run(labelsOff);
+  assert.equal(first.plans[0].verdict, 'review');
+  assert.ok(first.writes.length > 0, 'the first run publishes');
+  let settled = first;
+  for (let i = 0; i < 3 && settled.writes.length; i++) settled = await run(labelsOff);
+  assert.deepEqual(settled.writes, [], 'published, then quiet');
+  assert.deepEqual(db.model_jobs, []);
+  const isDiff = (q) => q.accept === 'application/vnd.github.diff';
+  const before = gh.visible();
+  assert.ok(before.labels.length > 0 && Object.keys(before.comments).length === 1, 'a label and a comment to keep');
+  // The same state, read with the model off, then as catch-up in shadow.
+  const key = `${REPO}#252@${INV.facts.pr.head_sha}`;
+  const off = await run(labelsOff);
+  const outcomeOff = db.publications[key].outcome;
+  const shadow = await run(labels);
+  assert.equal(shadow.runItem.triaged, 0, 'not a new head');
+  assert.deepEqual(shadow.out['Start run'][0].json.model_missing, [key]);
+  assert.deepEqual(shadow.out['Model queue only'][0].json.counts, { run_id: shadow.runItem.run_id, enqueued: 1, unknown: 0, catch_up: 1, deferred: 0 });
+  // GitHub: the same plan, publish outcome and requests (but the diff), and no write.
+  assert.deepEqual(shadow.plans, off.plans);
+  assert.deepEqual([outcomeOff, db.publications[key].outcome], ['up-to-date', 'up-to-date']);
+  assert.deepEqual([off.run.publish, shadow.run.publish], ['no-op', 'no-op']);
+  assert.deepEqual(shadow.writes, []);
+  assert.deepEqual(shadow.calls, off.calls);
+  assert.deepEqual(shadow.mine.filter((q) => !isDiff(q)), off.mine.filter((q) => !isDiff(q)));
+  assert.deepEqual(shadow.mine.filter(isDiff).map((q) => q.url), [`${API}/pulls/252`]);
+  assert.deepEqual(gh.visible(), before, 'labels, comments and statuses as they were');
+  // The database: one pending job for the head, and nothing left to catch up.
+  assert.deepEqual(db.model_jobs.map((j) => [j.head_sha, j.status]), [[INV.facts.pr.head_sha, 'pending']]);
+  const next = await run(labels);
+  assert.deepEqual(next.out['Start run'][0].json.model_missing, []);
+  assert.deepEqual(next.mine.filter(isDiff).map((q) => q.url), ['https://api.github.com/rate_limit']);
+  assert.deepEqual(next.writes, []);
+});
+
+test('poll: Record model queue runs the sync and writes its counts row, above Finish run', () => {
   const n = h.nodeOf(h.POLL, 'Record model queue');
   assert.equal(n.credentials.postgres.id, 'triagePostgres01');
   const sql = n.parameters.query.split('\n').filter((l) => !/^\s*--/.test(l)).join('\n');
-  assert.equal(sql, 'SELECT triage.model_queue_sync($1::jsonb, $2::integer) AS synced;');
+  assert.equal(sql, [
+    'WITH s AS (',
+    '  SELECT triage.model_queue_sync($1::jsonb, $2::integer) AS synced',
+    ')',
+    'INSERT INTO triage.heartbeat AS h (name, last_success, checked, detail)',
+    "SELECT 'model-queue', now(), now(), $3::jsonb || jsonb_build_object('synced', s.synced) FROM s",
+    'ON CONFLICT (name) DO UPDATE',
+    '  SET last_success = excluded.last_success, checked = excluded.checked, detail = excluded.detail',
+    'RETURNING detail;',
+  ].join('\n'), 'the sync, then the counts row; nothing else');
   assert.ok(h.nodeOf(h.POLL, 'Model queue only').position[1] < h.nodeOf(h.POLL, 'Run summary only').position[1]);
   const diff = h.nodeOf(h.POLL, 'PR diff');
   assert.equal(diff.parameters.method, 'GET');
