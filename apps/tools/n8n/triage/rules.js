@@ -3694,6 +3694,8 @@ const MODEL_BODY_HEADING = 'PR BODY (release notes, truncated):';
 const MODEL_EVIDENCE_MIN = 12;
 const MODEL_EVIDENCE_MAX = 2000;
 const MODEL_SUMMARY_MAX = 600;
+// The most model_diff_max and model_body_max may add up to, in characters.
+const MODEL_PAYLOAD_CAPS_MAX = 60000;
 
 function loadModel(cfg) {
   const mode = cfg.model_mode === undefined ? 'off' : cfg.model_mode;
@@ -3716,6 +3718,12 @@ function loadModel(cfg) {
     return { name: m.name, digest: m.digest };
   });
   if (mode !== 'off' && allowed.length === 0) throw new Error('config: model_allowed must list a model unless model_mode is off');
+  const diffMax = int('model_diff_max', 6000, 1, 100000);
+  const bodyMax = int('model_body_max', 12000, 1, 100000);
+  // Both caps together keep the payload well inside the model's 32k-token context.
+  if (diffMax + bodyMax > MODEL_PAYLOAD_CAPS_MAX) {
+    throw new Error(`config: model_diff_max + model_body_max must be at most ${MODEL_PAYLOAD_CAPS_MAX} (is ${diffMax + bodyMax})`);
+  }
   return {
     model_mode: mode,
     model_merge_min_confidence: conf,
@@ -3723,8 +3731,8 @@ function loadModel(cfg) {
     model_max_attempts: int('model_max_attempts', 3, 1, 10),
     model_lease_min: int('model_lease_min', 30, 1, 240),
     model_claim_max: int('model_claim_max', 3, 1, 10),
-    model_diff_max: int('model_diff_max', 6000, 1, 100000),
-    model_body_max: int('model_body_max', 12000, 1, 100000),
+    model_diff_max: diffMax,
+    model_body_max: bodyMax,
   };
 }
 
