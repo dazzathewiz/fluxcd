@@ -74,7 +74,7 @@ spec:
               limits:
                 memory: 64Mi
           - name: merge
-            image: node:26.14.0-alpine3.24
+            image: node:26.15.0-alpine3.24
             command: ["node", "/scripts/merge.js"]
             env:
             - name: WORK
