@@ -9,7 +9,9 @@
 // never logged), run the rails gate, then walk the open PRs oldest first and
 // merge the first one that passes every check. While a failure of its own
 // merge stands, it opens one revert PR for it and merges nothing but that
-// revert. See docs/n8n.md, "Merger" and "Auto-revert".
+// revert. See docs/n8n.md, "Merger" and "Auto-revert". With model_mode on it
+// also merges on the model path (modelReason); in shadow it only logs what
+// that path would do.
 //
 // Env: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY (PEM),
 // WORK (gate.json in, result.json out), TRIAGE_DIR (config.yaml, rules.js).
@@ -179,6 +181,94 @@ function packageReason(full, files, labels, config) {
   return { entry: r.entry, reason: ok ? null : 'package-diff' };
 }
 
+// ----------------------------------------------------------- the model path
+// model_mode on: a Renovate PR the triage App published at review, whose
+// head's latest local-model job has a low result. Everything is re-derived
+// here, from GitHub and from the job rows gate.json carries; the stored valid
+// flag is never read (any workflow with the triage database login could set it).
+
+// The head's latest job and the one result row that claims to have finished it
+// (reject_reason null), from gate.json. {job, row} or {reason}.
+function modelRows(gate, repo, pr, head) {
+  const jobs = ((gate && gate.model_jobs) || []).filter((j) => j && j.repo === repo && j.pr === pr && j.head_sha === head);
+  if (!jobs.length) return { reason: 'model-no-job' };
+  const job = jobs.sort((a, b) => b.id - a.id)[0];
+  if (job.truncated !== false) return { reason: 'model-truncated' };
+  if (job.status !== 'done' || typeof job.payload !== 'string' || !/^[0-9a-f]{64}$/.test(String(job.payload_sha))) return { reason: 'model-job-not-done' };
+  const rows = ((gate && gate.model_results) || []).filter((r) => r && String(r.job_id) === String(job.id)
+    && r.payload_sha === job.payload_sha && (r.reject_reason === null || r.reject_reason === undefined));
+  if (!rows.length) return { reason: 'model-no-result' };
+  if (rows.length > 1) return { reason: 'model-ambiguous' };
+  return { job, row: rows[0] };
+}
+
+// The row's verdict, confidence and model, and its evidence matched again
+// against the job's payload (rules.modelEvidence: normMd, elision and length
+// rules). The row's own kept flags are not read. A reason, or null.
+function modelRowReason(job, row, config) {
+  if (row.verdict !== 'low') return 'model-verdict';
+  if (typeof row.confidence !== 'number' || !Number.isFinite(row.confidence) || !(row.confidence >= config.model_merge_min_confidence) || row.confidence > 1) return 'model-confidence';
+  const digest = typeof row.model_digest === 'string' ? row.model_digest.replace(/^sha256:/, '') : null;
+  if (!(config.model_allowed || []).some((x) => x.name === row.model && x.digest === digest)) return 'model-not-allowed';
+  const reasons = (Array.isArray(row.reasons) ? row.reasons : []).filter((r) => r && typeof r.code === 'string' && typeof r.evidence === 'string');
+  if (!rules.modelEvidence(reasons, job.payload).some((r) => r.kept)) return 'model-evidence';
+  return null;
+}
+
+// The triage App's comment for this head SHA (its marker), latest first.
+function appTriageComment(comments, appLogin, head) {
+  return (comments || []).filter((c) => rules.isAppComment(c, appLogin) && Number.isInteger(c.id) && (rules.parseMarker(c.body) || {}).sha === head)
+    .sort((a, b) => a.id - b.id).pop() || null;
+}
+
+// Every model-path check. opts.status false skips the automerge-eligible
+// status (shadow, where the publish never sets it). A reason, or null.
+async function modelReason(pr, ctx, opts) {
+  const { config, repo } = ctx;
+  const appLogin = rules.appLoginOf(config);
+  const review = config.verdict_labels.review;
+  const labels = labelNames(pr);
+  if (!config.renovate_logins.includes(pr.user && pr.user.login)) return 'model-author';
+  if (pr.draft) return 'draft';
+  if (labels.includes(config.no_automerge_label)) return 'no-automerge';
+  const head = pr.head && pr.head.sha;
+  if (!SHA.test(String(head))) return 'bad-input';
+  const rows = modelRows(ctx.gate, repo, pr.number, head);
+  if (rows.reason) return rows.reason;
+  const rowWhy = modelRowReason(rows.job, rows.row, config);
+  if (rowWhy) return rowWhy;
+  if (!opts || opts.status !== false) {
+    const status = triageStatus(await ctx.statuses(head), config);
+    if (!status) return 'no-status';
+    if (status.state !== 'success') return `status-${['failure', 'error', 'pending'].includes(status.state) ? status.state : 'other'}`;
+  }
+  const full = await ctx.pull(pr.number);
+  if (!full || !full.head || full.head.sha !== head) return 'head-moved';
+  if (full.draft) return 'draft';
+  if (full.mergeable !== true) return 'not-mergeable';
+  if (!config.renovate_logins.includes(full.user && full.user.login)) return 'model-author';
+  // An App-set review label, and no human override on this commit.
+  const now = labelNames(full).length ? labelNames(full) : labels;
+  if (now.includes(config.no_automerge_label)) return 'no-automerge';
+  if (!now.includes(review)) return 'model-label';
+  const events = await ctx.events(pr.number);
+  const last = lastLabeled(events, review);
+  if (!last || !last.actor || last.actor.login !== appLogin) return 'model-label-actor';
+  if (rules.findOverride(events, appLogin, rules.managedLabels(config), rules.headSince({}, head, events))) return 'model-override';
+  // The App's triage comment for this head: verdict review, and no R11 render pending.
+  const comment = appTriageComment(await ctx.comments(pr.number), appLogin, head);
+  if (!comment) return 'model-no-comment';
+  if (rules.parseMarker(comment.body).verdict !== 'review') return 'model-comment-verdict';
+  if (/render pending/.test(comment.body)) return 'model-r11-pending';
+  // The stored payload is the one this PR gives now: rebuilt from GitHub.
+  const files = await ctx.files(pr.number);
+  if (!files || !Number.isInteger(full.changed_files) || files.length !== full.changed_files || !files.length) return 'files-incomplete';
+  const diff = await ctx.diff(pr.number);
+  const built = typeof diff === 'string' ? rules.modelPayloadFor({ title: full.title, body: full.body || '', user_login: full.user.login, files, diff }, config) : null;
+  if (!built || built.payload_sha !== rows.job.payload_sha || built.payload !== rows.job.payload) return 'model-payload';
+  return null;
+}
+
 // Every check, independently of the status's own reasoning. pr is the list
 // item; ctx carries lazy reads (pull, statuses, files, events). Returns
 // {path} to merge, or {reason} to skip.
@@ -213,8 +303,12 @@ async function evaluateCandidate(pr, ctx) {
   if (!cls) return { path: 'class' };
   const pkg = packageReason(full, files, labels, config);
   if (pkg.entry && !pkg.reason) return { path: 'package' };
+  // model_mode on only; in shadow the run logs it instead (run below).
+  const model = config.model_mode === 'on' ? await modelReason(pr, ctx) : null;
+  if (config.model_mode === 'on' && !model) return { path: 'model' };
   const why = approvalReason(labels, await ctx.events(pr.number), files, config, owner);
-  return why ? { reason: pkg.entry ? `${cls}/${pkg.reason}/${why}` : `${cls}/${why}` } : { path: 'approval' };
+  const parts = [cls].concat(pkg.entry ? [pkg.reason] : [], model ? [model] : [], [why]);
+  return why ? { reason: parts.join('/') } : { path: 'approval' };
 }
 
 // ----------------------------------------------------------- auto-revert
@@ -333,6 +427,7 @@ function appJwt(appId, pem, nowSec) {
 // fetch, with no redirects (a token never follows one) and a timeout.
 async function fetchHttp(req) {
   let res;
+  // text: the raw body, for a diff (Accept application/vnd.github.diff).
   try {
     res = await fetch(req.url, {
       method: req.method,
@@ -347,16 +442,16 @@ async function fetchHttp(req) {
   const text = await res.text();
   let body = null;
   try { body = text ? JSON.parse(text) : null; } catch (e) { body = null; }
-  return { status: res.status, headers: { link: res.headers.get('link') || '' }, body };
+  return { status: res.status, headers: { link: res.headers.get('link') || '' }, body, text };
 }
 
 // A GitHub client bound to one base URL. auth is set once the token exists.
 function githubClient(http, base) {
   let auth = null;
-  const call = async (method, pathOrUrl, body, bearer) => {
+  const call = async (method, pathOrUrl, body, bearer, accept) => {
     const url = pathOrUrl.startsWith('/') ? base + pathOrUrl : pathOrUrl;
     if (!url.startsWith(`${base}/`)) throw new MergeError('bad-url');
-    const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'triage-merge' };
+    const headers = { Accept: accept || 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'triage-merge' };
     const a = bearer ? `Bearer ${bearer}` : auth;
     if (a) headers.Authorization = a;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -381,7 +476,13 @@ function githubClient(http, base) {
     }
     return items;
   };
-  return { call, get, paged, setToken: (t) => { auth = `token ${t}`; } };
+  // A PR's diff as text, as the poll's PR diff node reads it.
+  const diff = async (p) => {
+    const r = await call('GET', p, undefined, undefined, 'application/vnd.github.diff');
+    if (r.status !== 200) throw new MergeError(`github-${r.status}`);
+    return typeof r.text === 'string' ? r.text : null;
+  };
+  return { call, get, paged, diff, setToken: (t) => { auth = `token ${t}`; } };
 }
 
 // The installation token, down-scoped to the repos and TOKEN_PERMISSIONS.
@@ -406,6 +507,8 @@ async function run(opts) {
   const { config, gate, env, http, now, dryRun, log } = opts;
   const mode = config.merge_mode;
   const detail = { mode, gate: null, considered: 0, merged: 0, merged_pr: null, skipped: [], refusals: [], drills: [] };
+  // model_mode shadow: what the model path would have done, as counts.
+  if (config.model_mode === 'shadow') detail.model_shadow = { would_merge: 0, refused: 0 };
   // resolved: watch ids the owner cleared; revert: a revert PR opened (or
   // tried) this run. merge-db.sh records both.
   const result = { ok: true, detail, merge: null, resolved: [], revert: null };
@@ -448,11 +551,21 @@ async function run(opts) {
     detail.gate = { state: g.state, prs: g.prs.slice(0, MAX_LISTED) };
     if (g.state === 'in-flight') { log(`merge: ${repo}: gate ${g.state} (PR ${g.prs.join(', ')})`); break; }
 
+    // Reads repeat across the paths (and the shadow model check): one per run.
+    const memo = (f) => {
+      const seen = new Map();
+      return (k) => {
+        if (!seen.has(k)) seen.set(k, f(k).catch((e) => { seen.delete(k); throw e; }));
+        return seen.get(k);
+      };
+    };
     const ctx = {
-      config, mode, repo, owner, events,
-      statuses: (sha) => gh.paged(`/repos/${repo}/commits/${sha}/statuses?per_page=100`),
-      pull: (n) => gh.get(`/repos/${repo}/pulls/${n}`),
-      files: (n) => gh.paged(`/repos/${repo}/pulls/${n}/files?per_page=100`),
+      config, mode, repo, owner, events: memo(events), gate,
+      statuses: memo((sha) => gh.paged(`/repos/${repo}/commits/${sha}/statuses?per_page=100`)),
+      pull: memo((n) => gh.get(`/repos/${repo}/pulls/${n}`)),
+      files: memo((n) => gh.paged(`/repos/${repo}/pulls/${n}/files?per_page=100`)),
+      comments: memo((n) => gh.paged(`/repos/${repo}/issues/${n}/comments?per_page=100`)),
+      diff: memo((n) => gh.diff(`/repos/${repo}/pulls/${n}`)),
       merges: ((gate && gate.merges) || []).filter((x) => x && x.repo === repo),
       reverts: ((gate && gate.reverts) || []).filter((x) => x && x.repo === repo),
       watches: ((gate && gate.watches) || []).filter((x) => x && x.repo === repo),
@@ -565,6 +678,21 @@ async function run(opts) {
         if (r.sha) record(pr, r.sha, 'test');
         continue;
       }
+      // model_mode shadow: one line per candidate on what the model path would
+      // do (every check but the eligible status, which shadow never sets).
+      // It merges nothing.
+      if (config.model_mode === 'shadow') {
+        let why;
+        try {
+          why = await modelReason(pr, ctx, { status: false });
+        } catch (e) {
+          // A failed read here must not stop the run's real paths.
+          why = `error-${e instanceof MergeError ? e.code : 'internal'}`;
+        }
+        if (why) detail.model_shadow.refused++;
+        else detail.model_shadow.would_merge++;
+        log(`merge: PR ${pr.number}: model path -> ${why ? `refuse ${why}` : 'would-merge'}`);
+      }
       const v = await evaluateCandidate(pr, ctx);
       if (!v.path) {
         if (detail.skipped.length < MAX_LISTED) detail.skipped.push({ pr: pr.number, reason: v.reason });
@@ -583,7 +711,8 @@ async function run(opts) {
 }
 
 const summary = (d) => `merge: mode ${d.mode}, gate ${d.gate ? d.gate.state : '-'}, considered ${d.considered || 0}, merged ${d.merged || 0}`
-  + `${d.revert && d.revert !== 'none' ? `, ${d.revert}` : ''}${d.error ? `, error ${d.error}` : ''}`;
+  + `${d.revert && d.revert !== 'none' ? `, ${d.revert}` : ''}`
+  + `${d.model_shadow ? `, model shadow would-merge ${d.model_shadow.would_merge} refused ${d.model_shadow.refused}` : ''}${d.error ? `, error ${d.error}` : ''}`;
 
 async function main() {
   const work = process.env.WORK || '/work';
@@ -621,6 +750,7 @@ if (require.main === module) {
 module.exports = {
   TOKEN_PERMISSIONS, DRILL_LABELS, PUSH_ATTEMPT_PATH, DRILL_AUTHOR_SUFFIX, MERGE_REFUSALS, MergeError,
   REVERT_TRIES, REVERT_MUTATION, revertStep, revertBody, evaluateRevertCandidate,
+  modelRows, modelRowReason, modelReason, appTriageComment,
   gateFromRows, ownerCleared, triageStatus, imageOnlyPatch, approvalReason, classReason, packageReason, evaluateCandidate,
   drillAids, appJwt, githubClient, installationToken, run, summary,
 };

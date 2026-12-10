@@ -97,6 +97,11 @@ removed:
   - rook-ceph
   - rook/ceph
 
+# The verdict for a PR by anyone outside renovate_logins (unless R9 blocks
+# it). human means "needs a person": today's behaviour, made explicit so a
+# later phase can change it. One of the verdicts.
+nonrenovate_verdict: human
+
 # Verdict: these packages always go to deep-review.
 deep_review_packages:
   - longhorn
@@ -265,10 +270,13 @@ drill_branch_prefix: "drill/"
 drill_paths: [apps/tools/drill/]
 
 # Local-model review of PRs the rules leave at review. off: nothing queued;
-# shadow: results go to the database only, no GitHub write; on: not built yet.
+# shadow: results go to the database only, no GitHub write, and the merger
+# only logs what its model path would do; on: the triage comment's Model review
+# line, the triage:model-reviewed label, the deep-review raise on escalate, the
+# model path's automerge-eligible status, and merges on the model path.
 # Quoted like write_mode.
 model_mode: "shadow"
-# A later model path merges only a low verdict at or above this confidence.
+# The model path merges only a low verdict at or above this confidence.
 model_merge_min_confidence: 0.75
 # The only models whose results count: name and its digest.
 model_allowed:

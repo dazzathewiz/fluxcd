@@ -627,7 +627,7 @@ test('config: labels is a valid write_mode, digest is not, and the label names a
   assert.throws(() => rules.loadConfig(withWriteMode(CONFIG_TEXT, 'digest')), /write_mode/);
   assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace('review: "triage:review"', 'review: "bug"')), /triage:review/);
   assert.throws(() => rules.loadConfig(CONFIG_TEXT.replace('outcome_labels: [merge, merge-watched]', 'outcome_labels: [merge, bug]')), /outcome_labels/);
-  assert.deepEqual(rules.managedLabels(CONFIG), ['triage:blocked', 'triage:deep-review', 'triage:review', 'triage:low-risk', 'triage:human', 'merge', 'merge-watched']);
+  assert.deepEqual(rules.managedLabels(CONFIG), ['triage:blocked', 'triage:deep-review', 'triage:review', 'triage:low-risk', 'triage:human', 'merge', 'merge-watched', 'triage:model-reviewed']);
   assert.equal(CONFIG.status_context, 'pr-triage/verdict');
 });
 
@@ -766,7 +766,8 @@ test('allowlist: a delete of a non-triage label is refused', () => {
   assert.match(problems(any), /"Remove label" is a DELETE .* matches no allowed write/);
   const wider = clone(h.PUBLISH);
   const n = wider.nodes.find((x) => x.name === 'Remove label');
-  n.parameters.url = n.parameters.url.replace("'merge-watched']", "'merge-watched', 'bug']");
+  n.parameters.url = n.parameters.url.replace("'triage:model-reviewed']", "'triage:model-reviewed', 'bug']");
+  assert.notEqual(n.parameters.url, h.PUBLISH.nodes.find((x) => x.name === 'Remove label').parameters.url);
   assert.match(problems(wider), /"Remove label" is a DELETE .* matches no allowed write/);
   const all = clone(h.PUBLISH);
   all.nodes.find((x) => x.name === 'Remove label').parameters.url = "=https://api.github.com/repos/{{ $('When called by the poll').first().json.repo }}/issues/{{ Number($('When called by the poll').first().json.pr) }}/labels";

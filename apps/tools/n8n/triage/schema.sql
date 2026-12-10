@@ -309,6 +309,10 @@ CREATE TABLE IF NOT EXISTS triage.model_results (
   received      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS model_results_pending_idx ON triage.model_results (id) WHERE outcome IS NULL;
+-- P4c: the result's optional resolve items, [string] (0 to 3, each 1 to 200
+-- characters). Shown in the comment in model_mode on; never part of the
+-- outcome. Additive: a revert leaves it unused.
+ALTER TABLE triage.model_results ADD COLUMN IF NOT EXISTS resolve jsonb;
 CREATE INDEX IF NOT EXISTS model_results_received_idx ON triage.model_results (received);
 
 -- Retention for the run logs: deletes triage.runs and triage.watch_runs rows
@@ -402,11 +406,12 @@ ALTER TABLE triage.watches ADD CONSTRAINT watches_resolution_check
   CHECK ((resolution IS NULL OR resolution IN ('later-ok', 'pruned', 'owner-cleared'))
          AND (resolution IS NULL) = (resolved_at IS NULL));
 
--- The merger merges its own revert PRs on the revert path, and PRs on the
--- package path (automerge_packages). Once a 'package' row exists, a narrower
--- check no longer validates: a revert of 'package' here is fixed forward.
+-- The merger merges its own revert PRs on the revert path, PRs on the package
+-- path (automerge_packages), and, in model_mode on, PRs on the model path.
+-- Once a 'package' or 'model' row exists, a narrower check no longer
+-- validates: a revert of either here is fixed forward.
 ALTER TABLE triage.merges DROP CONSTRAINT IF EXISTS merges_path_check;
-ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert', 'package'));
+ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert', 'package', 'model'));
 
 -- One row per merge the merger tried to revert: at most one revert per merge,
 -- ever. revert_pr is the PR it opened; error the last failure's short code;
@@ -538,8 +543,12 @@ $$;
 -- that finishes the job (valid, or evidence-not-found) is checked against the
 -- lease again under a row lock, so a lease that ran out or moved since the
 -- check is stored as rejected instead. Hard rejects leave the job as it is.
+-- P4c added p_resolve; the ten-argument version is dropped so only this one
+-- exists (roles.sql grants it).
+DROP FUNCTION IF EXISTS triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text);
 CREATE OR REPLACE FUNCTION triage.model_submit(p_job_id bigint, p_lease_token text, p_model text, p_model_digest text,
-  p_verdict text, p_confidence double precision, p_reasons jsonb, p_summary text, p_valid boolean, p_reject_reason text)
+  p_verdict text, p_confidence double precision, p_reasons jsonb, p_summary text, p_valid boolean, p_reject_reason text,
+  p_resolve jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage
 AS $$
@@ -560,12 +569,14 @@ BEGIN
     finishing := false;
   END IF;
   INSERT INTO triage.model_results (job_id, repo, pr, head_sha, payload_sha, model, model_digest, verdict, confidence,
-                                    reasons, summary, valid, reject_reason)
+                                    reasons, summary, valid, reject_reason, resolve)
   VALUES (j.id, j.repo, j.pr, j.head_sha, j.payload_sha, left(p_model, 128), left(p_model_digest, 80),
           CASE WHEN p_verdict IN ('low', 'review', 'block') THEN p_verdict END,
           CASE WHEN p_confidence BETWEEN 0 AND 1 THEN p_confidence END,
           CASE WHEN jsonb_typeof(p_reasons) = 'array' AND length(p_reasons::text) <= 16384 THEN p_reasons ELSE '[]'::jsonb END,
-          left(p_summary, 600), ok, why);
+          left(p_summary, 600), ok, why,
+          CASE WHEN jsonb_typeof(p_resolve) = 'array' AND jsonb_array_length(p_resolve) <= 3 AND length(p_resolve::text) <= 4096
+               THEN p_resolve END);
   IF finishing THEN
     UPDATE triage.model_jobs SET status = 'done', finished = now(), lease_token = NULL WHERE id = j.id;
   END IF;
@@ -630,4 +641,64 @@ BEGIN
 
   RETURN jsonb_build_object('outcomes', n_outcomes, 'superseded', n_superseded, 'enqueued', n_enqueued, 'failed', n_failed);
 END
+$$;
+
+-- Merge stats (P4c), report only: what merged, and how much of it without a
+-- person, over the last 7 and 30 days. The heartbeat upserts it into the
+-- merge-stats row of triage.heartbeat at most once a day; nothing alerts on it.
+--   paths:      merges per path in triage.merges (class, package, model,
+--               approval, revert, test);
+--   human:      merges the watcher saw (triage.watches) with no triage.merges
+--               row, in total and per merged_by;
+--   without_human / share_without_human: every path but approval (an owner's
+--               merge label: a person decided) over all merges, human ones
+--               included;
+--   reverts:    revert PRs the merger opened, and merged, in the window;
+--   watches:    failed and timed-out watches per path (human for a merge
+--               with no triage.merges row).
+-- The triage role reads all four tables already, so it runs as the caller.
+CREATE OR REPLACE FUNCTION triage.merge_stats_window(p_days integer) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path = pg_catalog, triage
+AS $$
+  WITH since AS (SELECT now() - make_interval(days => p_days) AS t),
+  paths AS (SELECT unnest(ARRAY['class', 'package', 'model', 'approval', 'revert', 'test']) AS path),
+  m AS (SELECT path FROM triage.merges, since WHERE merged_at > since.t),
+  hm AS (
+    SELECT coalesce(w.merged_by, 'unknown') AS merged_by FROM triage.watches w, since
+    WHERE w.merged_at > since.t
+      AND NOT EXISTS (SELECT 1 FROM triage.merges x WHERE x.repo = w.repo AND x.merge_sha = w.merge_sha)
+  ),
+  fw AS (
+    SELECT coalesce(x.path, 'human') AS path, w.status FROM triage.watches w
+    CROSS JOIN since
+    LEFT JOIN triage.merges x ON x.repo = w.repo AND x.merge_sha = w.merge_sha
+    WHERE w.merged_at > since.t AND w.status IN ('failed', 'timeout')
+  ),
+  n AS (
+    SELECT (SELECT count(*) FROM m) AS merger, (SELECT count(*) FROM m WHERE path <> 'approval') AS no_person,
+           (SELECT count(*) FROM hm) AS human
+  )
+  SELECT jsonb_build_object(
+    'days', p_days,
+    'paths', (SELECT jsonb_object_agg(p.path, (SELECT count(*) FROM m WHERE m.path = p.path)) FROM paths p),
+    'human', jsonb_build_object('total', n.human,
+      'by_merged_by', (SELECT coalesce(jsonb_object_agg(b.merged_by, b.c), '{}'::jsonb)
+                       FROM (SELECT merged_by, count(*) AS c FROM hm GROUP BY merged_by) b)),
+    'merges', n.merger + n.human,
+    'without_human', n.no_person,
+    'share_without_human', CASE WHEN n.merger + n.human > 0 THEN round(n.no_person::numeric / (n.merger + n.human), 3) END,
+    'reverts', jsonb_build_object(
+      'opened', (SELECT count(*) FROM triage.reverts r, since WHERE r.revert_pr IS NOT NULL AND r.created_at > since.t),
+      'merged', (SELECT count(*) FROM triage.reverts r, since WHERE r.merged_at > since.t)),
+    'watches', (SELECT jsonb_object_agg(p.path, jsonb_build_object(
+        'failed', (SELECT count(*) FROM fw WHERE fw.path = p.path AND fw.status = 'failed'),
+        'timeout', (SELECT count(*) FROM fw WHERE fw.path = p.path AND fw.status = 'timeout')))
+      FROM (SELECT path FROM paths UNION ALL SELECT 'human') p))
+  FROM n
+$$;
+
+CREATE OR REPLACE FUNCTION triage.merge_stats() RETURNS jsonb
+LANGUAGE sql STABLE SET search_path = pg_catalog, triage
+AS $$
+  SELECT jsonb_build_object('7d', triage.merge_stats_window(7), '30d', triage.merge_stats_window(30))
 $$;

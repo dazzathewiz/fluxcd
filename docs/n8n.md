@@ -512,6 +512,12 @@ makes it **blocked**, not finalised. If R9 couldn't run (for example, no redacti
 patterns loaded), the verdict is still `human` but left unfinalised, so a later
 ruleset checks it again.
 
+`human` means **needs a person**: no automation merges it, and only a person
+moves it on. `nonrenovate_verdict` in `config.yaml` names the verdict a
+non-Renovate PR gets, and is `human`; any other verdict name is accepted by
+validation, but nothing changes it today. A later phase stops non-Renovate PRs
+defaulting to `human`.
+
 `config.yaml` is validated on load. An unknown key, an invalid package name, an
 override naming a chart with no `helm_index` entry, or a floor that isn't
 `review` or `deep-review` fails the run. A test checks that every package these
@@ -557,8 +563,10 @@ labels it ever adds or removes:
 
 Outcome labels: `merge` and `merge-watched`. The App never adds them; it removes
 them when the verdict changes or the head SHA moves. Closing a PR is valid from
-every state. n8n never merges or closes anything. `rules.js` pins all seven names,
-so a config edit can't point a write at another label.
+every state. n8n never merges or closes anything. In `model_mode: "on"` the App
+also manages `triage:model-reviewed` (see [Local model
+review](#local-model-review-shadow)). `rules.js` pins all eight names, so a config
+edit can't point a write at another label.
 
 **Automation only escalates.** On one head SHA the order is low-risk, review,
 deep-review, human, blocked. When a new ruleset gives a less severe verdict than
@@ -598,7 +606,7 @@ commit.
 
 A second commit status the App sets on each head SHA, from the run after that
 SHA's verdict is first published. Nothing is posted while a head SHA is
-untriaged (except on the revert path, below). It's `success` on one of four
+untriaged (except on the revert path, below). It's `success` on one of five
 paths and `failure` otherwise, with the first reason that failed as a fixed
 description:
 
@@ -612,6 +620,11 @@ description:
   from config). That event must be later than the time n8n first recorded the
   head SHA, and later than any force push. The verdict isn't `blocked`, and no
   changed file is under `approval_excluded_paths`.
+- **Model** (`model_mode: "on"` only): a Renovate PR the App published at
+  `review` on this SHA, with a `merge` model outcome for the head's current
+  payload (see [Local model review](#local-model-review-shadow)), no human
+  override, not a draft, no `no-automerge`, the current ruleset, and no R11
+  render pending. Description `eligible: model review`.
 - **Revert:** the merger's own revert of a failed merge (see
   [Auto-revert](#auto-revert)). All of these hold:
   - the author is `<merger_app_slug>[bot]`;
@@ -1215,6 +1228,8 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
      of that, exactly one file, modified in place, whose patch changes one
      line, a `version:` line. No `triage:blocked`. R11 isn't read again: the
      triage App's `success` on the head SHA is the proof it finished;
+   - **model** (`on`, and `model_mode: "on"`): see [Model
+     path](#model-path) below;
    - **approval** (`on`, or `test` with the drill filter): `merge` or
      `merge-watched` is on the PR and its last `labeled` event is by the owner,
      no `triage:blocked`, and no file under `approval_excluded_paths`.
@@ -1222,7 +1237,40 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
    and `squash`. A 405 or 409 is recorded and the run moves to the next
    candidate. Any other failure stops the run, not ok.
 5. **Beat:** `{mode, gate, considered, merged, merged_pr, skipped, refusals,
-   drills}`. PR numbers and reason codes only.
+   drills}`, plus `model_shadow: {would_merge, refused}` in `model_mode:
+   "shadow"`. PR numbers and reason codes only.
+
+### Model path
+
+Active only when `model_mode` is `"on"`. In `"shadow"` the merger logs one line
+per candidate, `PR n: model path -> would-merge` or `-> refuse <reason>`, from
+every check below except the eligible status (shadow never sets it), and
+merges nothing on it. A head with no model job reads nothing more from GitHub.
+
+The App's `success` status is necessary, not enough. The merger trusts no
+stored verdict or flag, and re-derives each condition itself:
+
+- a `renovate_logins` author, not a draft, `mergeable` on a fresh read, no
+  `no-automerge`;
+- `triage:review` on the PR, its last `labeled` event by the triage App, and no
+  human override on the head SHA (the same rule as the publish);
+- the App's triage comment for the head SHA has verdict `review` and no R11
+  render pending;
+- the App's `pr-triage/automerge-eligible` `success` on the head SHA;
+- the head's **latest** model job (`gate.json` carries jobs and results; the
+  role has `SELECT` on the two tables) is `done` and not truncated, with
+  exactly one result row for that job's payload that wasn't rejected;
+- that row's verdict is `low`, its confidence at least
+  `model_merge_min_confidence`, and its model name and digest a
+  `model_allowed` entry;
+- the row's evidence matched again against the job's payload (`normMd`, the
+  elision and length rules) with at least one reason kept. The stored `valid`
+  and `kept` flags are never read;
+- the payload rebuilt from the PR's title, body, files and diff, read from
+  GitHub on this run, equals the job's payload and its sha256.
+
+It merges squash on the head SHA and records path `model`. The rails gate, one
+merge per run and the watch apply as on every path.
 
 ### Auto-revert
 
@@ -1276,6 +1324,7 @@ run, 15 to 30 minutes, while merging is already stopped.
 | `triage.watches` | `SELECT` |
 | `triage.merges` | `SELECT`, `INSERT` |
 | `triage.merges_id_seq` | `USAGE` |
+| `triage.model_jobs`, `triage.model_results` | `SELECT` (the [model path](#model-path)) |
 | function `triage.merger_beat(boolean, jsonb)` | `EXECUTE` |
 | functions `triage.merger_reverts()`, `merger_revert(...)`, `merger_revert_merged(...)`, `merger_resolve(bigint)` | `EXECUTE` |
 
@@ -1291,10 +1340,19 @@ DEFINER` with a pinned `search_path`, and `PUBLIC` can't execute it:
 - `merger_resolve` sets `owner-cleared` on an unresolved failed watch only.
 
 `triage.merges` has one row per merge: repo, PR, head SHA, merge SHA, path
-(`class`, `package`, `approval`, `test` or `revert`), when, and `merged_by`,
-the merger App's login. Once a `package` row exists, a schema without
-`package` in the check fails the `triage-schema` initContainer, so a revert of
-the package path is fixed forward on that line. The workflows' `triage` role can read `triage.merges` and
+(`class`, `package`, `model`, `approval`, `test` or `revert`), when, and
+`merged_by`, the merger App's login. Once a `package` or `model` row exists, a
+schema without that path in the check fails the `triage-schema` initContainer,
+so a revert of either path is fixed forward on that line.
+
+**`merge-stats`.** Once a day the heartbeat workflow writes a `merge-stats`
+row in `triage.heartbeat` from `triage.merge_stats()`: for the last 7 and 30
+days, merges per path, human merges (watched merges with no `triage.merges`
+row, counted by `merged_by`), the share merged without a person (every merger
+path except `approval`, over all merges), reverts opened and merged, and
+failed and timed-out watches per path (and `human`). It is a report only:
+nothing alerts on it or reads it back. The functions are read-only, run as the
+caller, and only the `triage` role can execute them. The workflows' `triage` role can read `triage.merges` and
 `triage.reverts`, for the revert path and the alert's `auto_revert`.
 
 ### Kill switches
@@ -1331,10 +1389,11 @@ functions unused, and the merger goes back to computing later-ok itself.
 
 A local model on the laptop reviews the Renovate PRs the rules leave at
 `review`. n8n queues the work, the laptop pulls it over three webhooks, and n8n
-checks every result against what it sent. In `model_mode: "shadow"` the results
-and what a model path *would* do go to the database only. **Nothing public
-changes yet**: no label, comment, status or merge comes from the model. The
-comment line, the `deep-review` raise and a merger path are later work.
+checks every result against what it sent. In `model_mode: "shadow"` (as
+shipped) the results and what a model path *would* do go to the database only,
+and the merger only logs its model path. **Nothing public changes**: every
+GitHub action planned in shadow is byte for byte what mode `off` plans.
+`model_mode: "on"` turns on the outputs below.
 
 **The queue.** Each poll run (shadow only; `off` does none of it) passes the
 open PRs it read to `planModelQueue` in `rules.js`, and one call to
@@ -1370,7 +1429,7 @@ answers three `POST`s under `/webhook/` on the n8n host:
 | --- | --- | --- |
 | `triage/claim` | `{device, max}` | `{jobs: [{id, pr, head_sha, payload}], lease_token}`: up to `model_claim_max` jobs, oldest first, leased for `model_lease_min` minutes. In mode `off`, no jobs. |
 | `triage/heartbeat` | `{lease_token}` | `{ok}`: extends every live lease under the token |
-| `triage/result` | `{job_id, lease_token, head_sha, model, model_digest, verdict, confidence, reasons: [{code, evidence}], summary}` | `{accepted, reason}` |
+| `triage/result` | `{job_id, lease_token, head_sha, model, model_digest, verdict, confidence, reasons: [{code, evidence}], summary, resolve?}` | `{accepted, reason}` |
 
 Each needs `Authorization: Bearer <triage-model-token>` (a Header Auth
 credential filled by the overwrite); without it n8n refuses the request. The
@@ -1394,7 +1453,9 @@ more.
 digest must match a `model_allowed` entry), and `bad-schema` (verdict
 `low`/`review`/`block`, confidence 0 to 1, one to three reasons with a
 kebab-case `code` of at most 40 characters and a string `evidence`, a
-`summary` of at most 600 characters). Each reason is then checked: evidence
+`summary` of at most 600 characters, and an optional `resolve`: zero to three
+strings, each 1 to 200 characters once trimmed). `resolve` is stored, trimmed,
+in `model_results.resolve`; it never changes an outcome. Each reason is then checked: evidence
 that elides (`...` or `…`), is under 12 characters once normalised, or isn't in
 the payload is marked `kept: false`. Both sides are normalised first (`normMd`:
 zero-width spaces, link targets, markdown punctuation and arrows removed,
@@ -1410,10 +1471,42 @@ rejected, which reasons were kept, and the outcome). The heartbeat's
 counts and the last result's time. Nothing alerts on it: the laptop sleeping is
 normal. `prune_runs` removes jobs and results after 30 days.
 
-**Off switch.** `model_mode: "off"` in `config.yaml`: the poll queues and
-records nothing, and a claim returns no jobs. Removing the token unpublishes
-the hook on the next pod start. `model_mode: "on"` is rejected by config
-validation until the model path exists.
+**The current payload.** A head's model outcome comes only from its latest
+job (the highest id for repo, PR and head SHA) and a result for that job's
+payload: its latest valid result, else the `evidence-not-found` row that
+finished it. A failed job is an outcome too (`escalate`). A result for an
+older payload of the same head (say, before the PR body was edited) is never
+used to publish or merge: while the newer job is pending there is no model
+outcome, and the PR stays at `review`. The poll's `Start run` reads this per
+head (`model_heads`); `modelForHead` in `rules.js` turns it into the outcome.
+
+**`model_mode: "on"`.** The publish, for a head with a model outcome and no
+human override:
+
+- a `Model review:` line in the triage comment: outcome, verdict, confidence,
+  the kept reason codes, the summary, and up to three `resolve` items. The free
+  text is reduced to plain text and checked against the redaction patterns;
+  any hit drops all of it (summary and resolve), keeping the codes and outcome;
+- the `triage:model-reviewed` label, added while the head's current payload
+  has an outcome, removed when it has none;
+- **merge**: the verdict stays `review` (`triage:review` kept), and
+  `pr-triage/automerge-eligible` is `success`, `eligible: model review`, on
+  the [model path](#model-path). A draft, `no-automerge`, a stale ruleset, an
+  R11 render pending or a review label not set by the App fails it;
+- **escalate**, a failed job included: `deep-review`, with the usual reset (a
+  new comment, `merge` and `merge-watched` removed), and the comment shows the
+  reasons and resolve items. Only a `review` verdict is raised, and automation only escalates, so it stays
+  on that head.
+
+Under a human override the comment shows the line and nothing else changes.
+A person adding or removing `triage:model-reviewed` is itself an override.
+A new model result clears the repo's list ETag in mode `on`, so the next poll
+publishes it.
+
+**Off switch.** `model_mode: "shadow"` stops every GitHub output and the merger
+model path; `"off"` also stops the queue: the poll queues and records nothing,
+and a claim returns no jobs. Removing the token unpublishes the hook on the
+next pod start.
 
 **Rollback** is `git revert`: the two tables and the four functions stay
 behind, unused, and so does the `triage-model-token` field.

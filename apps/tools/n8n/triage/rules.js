@@ -163,7 +163,7 @@ const CONFIG_KEYS = [
   'automerge_context', 'automerge_paths', 'approval_excluded_paths', 'no_automerge_label', 'automerge_packages',
   'merge_mode', 'merger_app_slug', 'drill_branch_prefix', 'drill_paths',
   'model_mode', 'model_merge_min_confidence', 'model_allowed', 'model_max_attempts', 'model_lease_min', 'model_claim_max',
-  'model_diff_max', 'model_body_max',
+  'model_diff_max', 'model_body_max', 'nonrenovate_verdict',
 ];
 const UPDATE_TYPES = ['digest', 'pin', 'patch', 'minor', 'major'];
 // clusters/ and gotk-components always go to deep-review, and apps/ needs no override.
@@ -291,7 +291,16 @@ function loadConfig(text) {
     helm_index: helmIndex,
     r11_mode: r11Mode,
     drift_ignore: loadDriftIgnore(cfg.drift_ignore),
+    nonrenovate_verdict: loadNonRenovateVerdict(cfg),
   }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg), loadModel(cfg));
+}
+
+// The verdict a PR by anyone outside renovate_logins gets (when R9 doesn't
+// block it). human, today's behaviour, means "needs a person".
+function loadNonRenovateVerdict(cfg) {
+  const v = cfg.nonrenovate_verdict === undefined ? 'human' : cfg.nonrenovate_verdict;
+  if (!VERDICTS.includes(v)) throw new Error(`config: nonrenovate_verdict must be one of ${VERDICTS.join(', ')}`);
+  return v;
 }
 
 // The triage-merge CronJob (merge.js). off: no merges; test: only the bot's
@@ -1470,18 +1479,19 @@ function buildContext(facts, config) {
 // blocked; otherwise the verdict is human, recorded finalised. If R9 couldn't
 // run, the verdict is still human but left unfinalised, so a later ruleset
 // checks it again.
-function evaluateHuman(facts, ctx) {
+function evaluateHuman(facts, ctx, config) {
+  const verdict = (config && config.nonrenovate_verdict) || 'human';
   const skipped = (id) => check(id, 'not_run', { compared: 'not applicable: not a Renovate PR (triaged by hand)' }, { required: false });
   const checks = CHECK_IDS.map((id) => (id === 'R9' ? checkR9(facts, ctx) : skipped(id))).map(finalize);
   const r9 = checks.find((c) => c.id === 'R9');
   if (r9.result === 'fail') return { verdict: 'blocked', reasons: ['R9 fail'], checks, dependants: [], finalise: false };
-  if (r9.result === 'pass') return { verdict: 'human', reasons: ['not a Renovate PR: triaged by hand'], checks, dependants: [], finalise: true };
-  return { verdict: 'human', reasons: ['not a Renovate PR: triaged by hand', 'R9 not run: left unfinalised'], checks, dependants: [], finalise: false };
+  if (r9.result === 'pass') return { verdict, reasons: ['not a Renovate PR: triaged by hand'], checks, dependants: [], finalise: true };
+  return { verdict, reasons: ['not a Renovate PR: triaged by hand', 'R9 not run: left unfinalised'], checks, dependants: [], finalise: false };
 }
 
 function evaluate(facts, config) {
   const ctx = buildContext(facts, config);
-  if (!ctx.isRenovate) return evaluateHuman(facts, ctx);
+  if (!ctx.isRenovate) return evaluateHuman(facts, ctx, config);
   const checks = [
     checkR1(facts, ctx),
     checkR2(facts, ctx, config),
@@ -2344,7 +2354,12 @@ const STATUS_DESCRIPTIONS = {
   human: 'human: a person decides',
   blocked: 'blocked: no further action on this commit',
 };
+// model_mode on: the App sets this label while a model outcome exists for the
+// head's current payload. Managed like the verdict labels, so a person adding
+// or removing it is a human override.
+const MODEL_LABEL = 'triage:model-reviewed';
 const LABEL_STYLES = {
+  [MODEL_LABEL]: { color: '1d76db', description: 'PR triage: reviewed by the local model' },
   'triage:low-risk': { color: '0e8a16', description: 'PR triage: low risk, the merge signal' },
   'triage:review': { color: 'fbca04', description: 'PR triage: needs a review' },
   'triage:deep-review': { color: 'd93f0b', description: 'PR triage: needs a deep review' },
@@ -2372,7 +2387,7 @@ function parseMarker(body) {
 }
 
 function managedLabels(config) {
-  return VERDICTS.map((v) => config.verdict_labels[v]).concat(config.outcome_labels);
+  return VERDICTS.map((v) => config.verdict_labels[v]).concat(config.outcome_labels, [MODEL_LABEL]);
 }
 
 function severity(verdict) {
@@ -2403,6 +2418,7 @@ const REASON_TEMPLATES = [
   tpl('not a Renovate PR: triaged by hand'),
   tpl('R9 not run: left unfinalised'),
   tpl('R11 rendered chart: (?:review|deep-review)'),
+  tpl('model review: escalate'),
 ];
 
 function templatedReason(reason, config) {
@@ -2449,6 +2465,7 @@ function renderTriageComment(input, config) {
   if (why.length) lines.push('', '**Why**', ...why.map((r) => `- ${r}`));
   if (deps.length) lines.push('', '**Check outside the repo**', ...deps.map((d) => `- ${d}`));
   if (input.r11_line) lines.push('', input.r11_line);
+  if (input.model_line) lines.push('', input.model_line);
   if (input.rules_drift_line) lines.push('', input.rules_drift_line);
   if (triaged && triaged !== verdict) {
     lines.push('', `Held at \`${verdict}\`: this ruleset gave \`${triaged}\`, and triage only escalates a commit.`);
@@ -2563,6 +2580,9 @@ const AUTOMERGE_DESCRIPTIONS = {
   'package-change': 'not eligible: not exactly one version change of the allowed package',
   'package-update': 'not eligible: update type not allowed for this package',
   draft: 'not eligible: draft PR',
+  model: 'eligible: model review',
+  'model-label': 'not eligible: review label not set by triage on this commit',
+  'model-r11': 'not eligible: rendered-chart diff not finished',
 };
 
 // The facts automergeStatus reads from a PR, taken from what the poll already
@@ -2627,8 +2647,10 @@ function laterOf(a, b) {
 //           since: the start of this head SHA's window (headSince);
 //           head_recorded_at: when n8n first recorded this head SHA (null: this run)
 //   triage  {verdict, ruleset, current_ruleset, published_verdict, published_label,
-//            changes: [{kind, update}], r11}, or null while the head SHA is untriaged.
-//           r11: the head SHA's R11 summary (r11Summary), for the package path.
+//            changes: [{kind, update}], r11, model}, or null while the head SHA is untriaged.
+//           r11: the head SHA's R11 summary (r11Summary), for the package and model paths.
+//           model: modelForHead's result for the head (model_mode on only; null
+//           under a human override), for the model path.
 //   labelEvents the PR's issue events (items, complete)
 //   owner   the repository owner's login, from the repo API
 // Returns {state, description, path, reason}, or null: post nothing.
@@ -2669,8 +2691,23 @@ function automergeStatus(pr, triage, labelEvents, config, owner) {
     return out('success', 'package', 'package');
   }
 
+  // The model path: the model's merge outcome for the head's current payload,
+  // on a Renovate PR the App published at review on this commit, with R11
+  // finished. A failure here still lets an owner's merge label through below.
+  let modelReason = null;
+  if (config.model_mode === 'on' && triage.model && triage.model.outcome === 'merge' && triage.verdict === 'review'
+    && config.renovate_logins.includes(pr.author)) {
+    const review = config.verdict_labels.review;
+    if (pr.draft) modelReason = 'draft';
+    else if (triage.ruleset !== triage.current_ruleset) modelReason = 'ruleset';
+    else if (triage.published_verdict !== 'review' || triage.published_label !== review || !labels.includes(review)) modelReason = 'model-label';
+    else if (findOverride(events, appLogin, managedLabels(config), pr.since)) modelReason = 'override';
+    else if (!triage.r11 || !['none'].concat(R11_FINISHED).includes(triage.r11.state)) modelReason = 'model-r11';
+    else return out('success', 'model', 'model');
+  }
+
   const present = config.outcome_labels.filter((n) => labels.includes(n));
-  if (!present.length) return fail(pkg.entry ? pkg.reason : classReason);
+  if (!present.length) return fail(modelReason || (pkg.entry ? pkg.reason : classReason));
   const lastLabeled = (name) => events
     .filter((e) => e && e.event === 'labeled' && e.label && e.label.name === name && e.created_at)
     .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || (a.id || 0) - (b.id || 0))
@@ -2901,15 +2938,22 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
 
   const managed = managedLabels(config);
   const published = publication && VERDICTS.includes(publication.verdict) ? publication : null;
+  const override = findOverride(events, appLogin, managed, p.since);
+  // model_mode on: the model's word on the head's current payload
+  // (modelForHead). Under a human override it is shown and changes nothing else.
+  const model = config.model_mode === 'on' && ctx.model ? ctx.model : null;
   // r11_mode on: a render that finished after the verdict can still raise it.
-  const raised = applyR11({ verdict: verdict.verdict, reasons: verdict.reasons || [] }, ctx.r11);
+  const r11Raised = applyR11({ verdict: verdict.verdict, reasons: verdict.reasons || [] }, ctx.r11);
+  // An escalate outcome, a failed job included, raises review to deep-review.
+  const raised = model && !override && model.outcome === 'escalate' && r11Raised.verdict === 'review'
+    ? { verdict: 'deep-review', reasons: r11Raised.reasons.concat('model review: escalate') } : r11Raised;
   const triaged = raised.verdict;
   // Rule 2: on one head SHA the automation only escalates.
   const eff = published && severity(published.verdict) > severity(triaged) ? published.verdict : triaged;
   const label = config.verdict_labels[eff];
-  const override = findOverride(events, appLogin, managed, p.since);
   const status = { state: STATUS_STATES[eff], context: config.status_context, description: STATUS_DESCRIPTIONS[eff] };
-  const body = renderTriageComment({ head_sha: p.head_sha, ruleset: verdict.ruleset, verdict: eff, triaged_verdict: triaged, reasons: raised.reasons, override: !!override, r11_line: r11Line(ctx.r11), rules_drift_line: rulesDriftLine(ctx.rules_drift) }, config);
+  const modelText = model ? modelLine(model, patterns.list) : null;
+  const body = renderTriageComment({ head_sha: p.head_sha, ruleset: verdict.ruleset, verdict: eff, triaged_verdict: triaged, reasons: raised.reasons, override: !!override, r11_line: r11Line(ctx.r11), model_line: modelText, rules_drift_line: rulesDriftLine(ctx.rules_drift) }, config);
   Object.assign(plan, {
     verdict: eff, triaged_verdict: triaged, ruleset: verdict.ruleset,
     label: override ? (published ? published.label || null : null) : label,
@@ -2923,7 +2967,7 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
     published ? {
       verdict: eff, ruleset: verdict.ruleset, current_ruleset: ctx.automerge.current_ruleset,
       published_verdict: published.verdict, published_label: published.label || null, changes: (ctx.automerge.facts || {}).changes || [],
-      r11: ctx.r11 || null,
+      r11: ctx.r11 || null, model: model && !override ? model : null,
     } : null,
     events, config, ctx.automerge.owner) : null;
   const automerge = am ? { state: am.state, context: config.automerge_context, description: am.description } : null;
@@ -2942,8 +2986,10 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
   // An override alone is not a re-triage: with nothing new published here
   // (same verdict, same ruleset), the comment stays as it is.
   const retriage = !published || published.verdict !== eff || published.ruleset !== verdict.ruleset;
+  // Under an override, a new or changed Model review line is still shown.
+  const modelNew = !!modelText && !!target && !target.body.includes(modelText);
   if (!target) actions.push({ type: 'create_comment', body });
-  else if (target.body !== body && (retriage || !override)) actions.push({ type: 'edit_comment', comment_id: target.id, body });
+  else if (target.body !== body && (retriage || !override || modelNew)) actions.push({ type: 'edit_comment', comment_id: target.id, body });
 
   if (!override) {
     const sameVerdict = !!published && published.verdict === eff;
@@ -2957,8 +3003,19 @@ function planPublish(prState, verdict, publication, labelEvents, appLogin, ctx) 
       if (!current.includes(label)) {
         if (!(p.repo_labels || []).includes(label)) actions.push(Object.assign({ type: 'ensure_label', name: label }, LABEL_STYLES[label]));
       }
-      for (const n of current) if (n !== label) actions.push({ type: 'remove_label', name: n });
+      for (const n of current) if (n !== label && n !== MODEL_LABEL) actions.push({ type: 'remove_label', name: n });
       if (!current.includes(label)) actions.push({ type: 'add_label', name: label });
+    }
+    // model_mode on: triage:model-reviewed while a model outcome exists for
+    // the head's current payload, and not otherwise.
+    if (config.model_mode === 'on') {
+      const has = p.labels.includes(MODEL_LABEL);
+      if (model && !has) {
+        if (!(p.repo_labels || []).includes(MODEL_LABEL)) actions.push(Object.assign({ type: 'ensure_label', name: MODEL_LABEL }, LABEL_STYLES[MODEL_LABEL]));
+        actions.push({ type: 'add_label', name: MODEL_LABEL });
+      } else if (!model && has) {
+        actions.push({ type: 'remove_label', name: MODEL_LABEL });
+      }
     }
   }
   // Last, after the labels. Only a changed state or description is posted.
@@ -3680,7 +3737,10 @@ function planWatchPublish(watch, reads, ctx) {
 // jobs over the TriageModelHook webhooks and posts a result, which is checked
 // against the payload it was sent. off: nothing is queued and a claim returns
 // no jobs. shadow: results and the outcome a model path would take go to the
-// database only, with no GitHub write. on: not built yet.
+// database only, with no GitHub write. on: the publish also writes the
+// comment's Model review line, the triage:model-reviewed label, the deep-review
+// raise and the model path's automerge-eligible status (planPublish), and the
+// merger may merge on the model path (merge.js).
 const MODEL_MODES = ['off', 'shadow', 'on'];
 const MODEL_VERDICTS = ['low', 'review', 'block'];
 const MODEL_OUTCOMES = ['merge', 'escalate'];
@@ -3688,18 +3748,21 @@ const MODEL_REJECTS = ['bad-lease', 'superseded', 'stale-head', 'model-not-allow
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const MODEL_DIGEST = /^[0-9a-f]{64}$/;
 const MODEL_REASON_CODE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MODEL_BODY_KEYS = ['job_id', 'lease_token', 'head_sha', 'model', 'model_digest', 'verdict', 'confidence', 'reasons', 'summary'];
+const MODEL_BODY_KEYS = ['job_id', 'lease_token', 'head_sha', 'model', 'model_digest', 'verdict', 'confidence', 'reasons', 'summary', 'resolve'];
 // The payload's fixed heading for the PR body, as the benchmark packets have it.
 const MODEL_BODY_HEADING = 'PR BODY (release notes, truncated):';
 const MODEL_EVIDENCE_MIN = 12;
 const MODEL_EVIDENCE_MAX = 2000;
 const MODEL_SUMMARY_MAX = 600;
+// resolve: optional, up to this many items, each 1 to MODEL_RESOLVE_ITEM_MAX
+// characters after trimming. Shown in the comment in mode on; never part of the outcome.
+const MODEL_RESOLVE_MAX = 3;
+const MODEL_RESOLVE_ITEM_MAX = 200;
 // The most model_diff_max and model_body_max may add up to, in characters.
 const MODEL_PAYLOAD_CAPS_MAX = 60000;
 
 function loadModel(cfg) {
   const mode = cfg.model_mode === undefined ? 'off' : cfg.model_mode;
-  if (mode === 'on') throw new Error('config: model_mode on is not built yet; use off or shadow');
   if (!MODEL_MODES.includes(mode)) throw new Error(`config: model_mode must be one of ${MODEL_MODES.join(', ')}`);
   const int = (key, def, min, max) => {
     const v = cfg[key] === undefined ? def : cfg[key];
@@ -3799,13 +3862,47 @@ function normMd(s) {
 
 const isPlainObject = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
 
+// Each reason's evidence checked against the payload: elided (... or …), under
+// MODEL_EVIDENCE_MIN characters once normalised, or not in the normalised
+// payload is kept: false. validateModelResult and the merger (merge.js) both
+// use this, so the merger re-derives what was kept from the stored payload.
+function modelEvidence(reasons, payload) {
+  const hay = normMd(payload);
+  return (Array.isArray(reasons) ? reasons : []).map((r) => {
+    const rr = isPlainObject(r) ? r : {};
+    const evidence = typeof rr.evidence === 'string' ? rr.evidence : '';
+    const ev = normMd(evidence);
+    let why = null;
+    if (/\.\.\.|…/.test(evidence)) why = 'elided';
+    else if (ev.length < MODEL_EVIDENCE_MIN) why = 'too-short';
+    else if (!hay.includes(ev)) why = 'not-found';
+    return why ? { code: rr.code, evidence, kept: false, why } : { code: rr.code, evidence, kept: true };
+  });
+}
+
+// resolve, trimmed, if it has the allowed shape; undefined when absent; null
+// for any other shape.
+function modelResolve(v) {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.length > MODEL_RESOLVE_MAX) return null;
+  const out = [];
+  for (const x of v) {
+    if (typeof x !== 'string') return null;
+    const t = x.trim();
+    if (t.length < 1 || t.length > MODEL_RESOLVE_ITEM_MAX) return null;
+    out.push(t);
+  }
+  return out;
+}
+
 // Checks one posted result against the job it answers.
 //   job   {id, repo, pr, head_sha, payload, payload_sha, truncated, status,
 //          lease_token, lease_expired} as the hook loaded it, or null
 //   body  the posted JSON: {job_id, lease_token, head_sha, model, model_digest,
-//          verdict, confidence, reasons: [{code, evidence}], summary}
-// Returns {valid, reject_reason, verdict, confidence, reasons, summary, model,
-// model_digest}. The hard rejects (bad-lease, superseded, stale-head,
+//          verdict, confidence, reasons: [{code, evidence}], summary,
+//          resolve (optional): [string]}
+// Returns {valid, reject_reason, verdict, confidence, reasons, summary, resolve,
+// model, model_digest}. resolve is null unless the schema holds. The hard rejects (bad-lease, superseded, stale-head,
 // model-not-allowed, bad-schema) are stored and leave the job as it is. A
 // reason whose evidence is elided, too short, or not in the payload is kept
 // with kept: false; with no reason kept the result is evidence-not-found.
@@ -3819,6 +3916,7 @@ function validateModelResult(job, body, cfg) {
     confidence: typeof b.confidence === 'number' && b.confidence >= 0 && b.confidence <= 1 ? b.confidence : null,
     reasons: [],
     summary: str(b.summary, MODEL_SUMMARY_MAX),
+    resolve: null,
     model: str(b.model, 128),
     model_digest: str(b.model_digest, 80),
   };
@@ -3837,17 +3935,12 @@ function validateModelResult(job, body, cfg) {
     && MODEL_VERDICTS.includes(b.verdict)
     && typeof b.confidence === 'number' && Number.isFinite(b.confidence) && b.confidence >= 0 && b.confidence <= 1
     && Array.isArray(b.reasons) && b.reasons.length >= 1 && b.reasons.length <= 3 && b.reasons.every(reasonOk)
-    && typeof b.summary === 'string' && b.summary.length <= MODEL_SUMMARY_MAX;
+    && typeof b.summary === 'string' && b.summary.length <= MODEL_SUMMARY_MAX
+    && modelResolve(b.resolve) !== null;
   if (!schemaOk) return reject('bad-schema');
-  const hay = normMd(job.payload);
-  out.reasons = b.reasons.map((r) => {
-    const ev = normMd(r.evidence);
-    let why = null;
-    if (/\.\.\.|…/.test(r.evidence)) why = 'elided';
-    else if (ev.length < MODEL_EVIDENCE_MIN) why = 'too-short';
-    else if (!hay.includes(ev)) why = 'not-found';
-    return why ? { code: r.code, evidence: r.evidence, kept: false, why } : { code: r.code, evidence: r.evidence, kept: true };
-  });
+  const resolve = modelResolve(b.resolve);
+  if (resolve !== undefined) out.resolve = resolve;
+  out.reasons = modelEvidence(b.reasons, job.payload);
   if (!out.reasons.some((r) => r.kept)) return reject('evidence-not-found');
   return Object.assign(out, { valid: true, reject_reason: null });
 }
@@ -3899,6 +3992,14 @@ function modelReads(lists, selected, missing, config) {
   return { diff: fresh.concat(behind.slice(0, room)), catch_up: behind.slice(0, room), deferred: behind.slice(room) };
 }
 
+// The payload for one PR, with its dependants' checks: the poll's queue and the
+// merger (which rebuilds it to check the stored job) both use this.
+//   p  {title, body, user_login, files: GitHub's file list, diff: text}
+function modelPayloadFor(p, config) {
+  const ctx = buildContext({ pr: { user_login: p.user_login, body: p.body || '' }, files: { items: p.files } }, config);
+  return buildModelPayload({ title: p.title }, p.files, p.diff, p.body, dependantsOf(ctx, config), config);
+}
+
 // One poll's queue work (model_mode shadow or on), for triage.model_queue_sync.
 //   prs       per open PR read this run: {repo, number, head_sha, draft,
 //             user_login, title, body, files (array | null), diff (string |
@@ -3924,8 +4025,7 @@ function planModelQueue(prs, listed, results, config) {
       continue;
     }
     if (!Array.isArray(p.files) || typeof p.diff !== 'string') { entry.known = false; continue; }
-    const ctx = buildContext({ pr: { user_login: p.user_login, body: p.body || '' }, files: { items: p.files } }, config);
-    const built = buildModelPayload({ title: p.title }, p.files, p.diff, p.body, dependantsOf(ctx, config), config);
+    const built = modelPayloadFor(p, config);
     if (!built) continue;
     entry.payload_sha = built.payload_sha;
     enqueue.push({ repo: p.repo, pr: p.number, head_sha: p.head_sha, payload_sha: built.payload_sha, payload: built.payload, truncated: built.truncated });
@@ -3935,6 +4035,72 @@ function planModelQueue(prs, listed, results, config) {
     outcome: modelOutcome(r, { status: r.job_status, truncated: r.truncated }, config, { verdict: r.verdict_now || null, r11_pending: r.r11_pending === true }),
   }));
   return { enqueue, seen, listed: listed || [], outcomes };
+}
+
+// The model's word on one head, for the publish (model_mode on). Only the
+// head's latest job counts: a result for an older payload of the same head
+// keeps its recorded outcome, but is never used here or by the merger.
+//   row  {job: the newest job for (repo, pr, head_sha): {id, payload_sha,
+//        status, truncated}, result: that job's latest valid result, else the
+//        result that finished it (evidence-not-found), or null: {job_id,
+//        payload_sha, valid, verdict, confidence, reasons, summary, resolve}}
+// Returns null while the latest job has no outcome (pending, claimed,
+// superseded, or done with no such result). Otherwise {outcome, failed, valid,
+// verdict, confidence, codes, summary, resolve}: outcome is the model's own
+// (modelOutcome with the rules at review and no render pending); planPublish
+// checks the rules verdict, R11 and overrides itself. A failed job escalates.
+function modelForHead(row, config) {
+  const job = isPlainObject(row) && isPlainObject(row.job) ? row.job : null;
+  if (!job) return null;
+  if (job.status === 'failed') {
+    return { outcome: 'escalate', failed: true, valid: false, verdict: null, confidence: null, codes: [], summary: null, resolve: [] };
+  }
+  const res = isPlainObject(row.result) && String(row.result.job_id) === String(job.id) && row.result.payload_sha === job.payload_sha ? row.result : null;
+  if (job.status !== 'done' || !res) return null;
+  const outcome = modelOutcome(res, { status: job.status, truncated: job.truncated }, config, { verdict: 'review', r11_pending: false });
+  const reasons = (Array.isArray(res.reasons) ? res.reasons : [])
+    .filter((x) => isPlainObject(x) && typeof x.code === 'string' && x.code.length <= 40 && MODEL_REASON_CODE.test(x.code));
+  const kept = reasons.filter((x) => x.kept === true);
+  return {
+    outcome,
+    failed: false,
+    valid: res.valid === true,
+    verdict: MODEL_VERDICTS.includes(res.verdict) ? res.verdict : null,
+    confidence: typeof res.confidence === 'number' && res.confidence >= 0 && res.confidence <= 1 ? res.confidence : null,
+    codes: Array.from(new Set((kept.length ? kept : reasons).map((x) => x.code))),
+    summary: typeof res.summary === 'string' ? res.summary : null,
+    resolve: modelResolve(res.resolve) || [],
+  };
+}
+
+// Model free text as one plain line: no HTML, no backticks, no link syntax.
+function modelText(s, max) {
+  return codePointSlice(String(s).replace(/[<>`]/g, ' ').replace(/\]\(/g, '] (').replace(/\s+/g, ' ').trim(), max).text;
+}
+
+// The triage comment's Model review line (model_mode on): the outcome, the
+// model's verdict and confidence and the reason codes, then the summary and
+// up to MODEL_RESOLVE_MAX resolve items. The free text goes through the
+// redaction patterns (compiled): any hit drops all of it, leaving the codes
+// and the outcome.
+function modelLine(model, compiled) {
+  if (!model) return null;
+  if (model.failed) return '**Model review:** `escalate`: the model review failed (no result after every attempt).';
+  const parts = [`**Model review:** \`${model.outcome}\``];
+  if (model.verdict) parts.push(`verdict \`${model.verdict}\``);
+  if (model.confidence !== null) parts.push(`confidence ${model.confidence.toFixed(2)}`);
+  let head = parts.join(', ');
+  if (model.codes.length) head += `; reasons ${model.codes.map((c) => `\`${c}\``).join(', ')}`;
+  if (!model.valid) head += '; evidence not found in the payload';
+  head += '.';
+  const summary = model.summary ? modelText(model.summary, MODEL_SUMMARY_MAX) : '';
+  const resolve = (model.resolve || []).slice(0, MODEL_RESOLVE_MAX).map((x) => modelText(x, MODEL_RESOLVE_ITEM_MAX)).filter(Boolean);
+  if (!summary && !resolve.length) return head;
+  if (countMatches([summary].concat(resolve).join('\n'), compiled || [])) return `${head} Summary withheld.`;
+  const lines = [head];
+  if (summary) lines.push('', `Summary: ${summary}`);
+  if (resolve.length) lines.push('', 'To resolve:', ...resolve.map((x) => `- ${x}`));
+  return lines.join('\n');
 }
 
 const RULES_EXPORTS = {
@@ -3961,6 +4127,7 @@ const RULES_EXPORTS = {
   rulesDriftForPr, planRulesDrift,
   MODEL_MODES, MODEL_VERDICTS, MODEL_OUTCOMES, MODEL_REJECTS, loadModel, buildModelPayload, stripRenovateTable, normMd,
   validateModelResult, modelOutcome, modelReads, planModelQueue,
+  MODEL_LABEL, MODEL_EVIDENCE_MIN, MODEL_RESOLVE_MAX, MODEL_RESOLVE_ITEM_MAX, modelEvidence, modelResolve, modelForHead, modelLine, modelPayloadFor,
 };
 
 if (typeof module !== 'undefined' && module.exports && typeof $input === 'undefined') {
