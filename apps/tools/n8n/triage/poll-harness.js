@@ -171,6 +171,7 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
       app_id: db.config['github-app-id'] || null, installation_id: db.config['github-app-installation-id'] || null,
       model_results: modelResultsAwaiting(db),
       model_missing: modelMissing(db, current),
+      model_heads: modelHeads(db),
     },
   };
 }
@@ -198,6 +199,28 @@ function modelResultsAwaiting(db) {
       };
     })
     .filter(Boolean);
+}
+
+// Start run's model_heads: per head, its latest job (highest id) and that
+// job's latest valid result, else the one that finished it (evidence-not-found).
+function modelHeads(db) {
+  const latest = {};
+  for (const j of db.model_jobs || []) if (!latest[keyOf(j)] || j.id > latest[keyOf(j)].id) latest[keyOf(j)] = j;
+  const out = {};
+  for (const [k, j] of Object.entries(latest)) {
+    const rs = (db.model_results || []).filter((r) => r.job_id === j.id && (r.payload_sha === undefined || r.payload_sha === j.payload_sha)
+      && (r.valid || r.reject_reason === 'evidence-not-found'))
+      .sort((a, b) => (b.valid === true) - (a.valid === true) || b.id - a.id);
+    const r = rs[0];
+    out[k] = {
+      job: { id: j.id, payload_sha: j.payload_sha, status: j.status, truncated: j.truncated },
+      result: r ? {
+        job_id: r.job_id, payload_sha: j.payload_sha, valid: r.valid, verdict: r.verdict, confidence: r.confidence,
+        reasons: r.reasons || [], summary: r.summary || null, resolve: r.resolve || null,
+      } : null,
+    };
+  }
+  return out;
 }
 
 // triage.model_queue_sync, modelled (model-db.test.js runs the SQL itself):
@@ -474,4 +497,4 @@ async function runPoll(opts) {
   return { run: start.run, runItem, plans: plans.map((p) => p.json.plan), calls, alerts, out };
 }
 
-module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelMissing, modelQueueSync };
+module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelMissing, modelQueueSync, modelHeads };

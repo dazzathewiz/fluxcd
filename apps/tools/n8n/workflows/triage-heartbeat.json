@@ -168,6 +168,28 @@
         }
       },
       "notes": "Runs after the ping branch (it sits below it). The deleted counts go to the n8n-db log via triage.prune_runs()."
+    },
+    {
+      "id": "0b7c1d8e-0108-4a00-9000-000000000109",
+      "name": "Merge stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        700
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- At most once a day: the merge-stats row, from triage.merge_stats() (merges\n-- per path, merges by a person, the share made without one, reverts and\n-- failed watches, over 7 and 30 days). Report only: nothing alerts on it.\nINSERT INTO triage.heartbeat AS h (name, last_success, checked, detail)\nVALUES ('merge-stats', now(), now(), triage.merge_stats())\nON CONFLICT (name) DO UPDATE\n  SET last_success = excluded.last_success, checked = excluded.checked, detail = excluded.detail\n  WHERE h.last_success IS NULL OR h.last_success <= now() - interval '1 day'\nRETURNING h.name;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "triagePostgres01",
+          "name": "Postgres triage (credential overwrite)"
+        }
+      },
+      "notes": "Report only: nothing alerts on it. Runs after the ping branch and Retention (it sits below them)."
     }
   ],
   "connections": {
@@ -181,6 +203,11 @@
           },
           {
             "node": "Retention",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge stats",
             "type": "main",
             "index": 0
           }

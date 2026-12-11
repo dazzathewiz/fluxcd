@@ -180,8 +180,8 @@ test('heartbeat: no disabled node, and it pings on every run', () => {
   for (const n of BEAT.nodes) assert.ok(n.disabled !== true, `"${n.name}" is disabled`);
   assert.ok(!BEAT.nodes.some((n) => n.name === 'Alert Home Assistant (P2)'));
   assert.ok(!BEAT.nodes.some((n) => n.type === 'n8n-nodes-base.httpRequest'), 'the heartbeat makes no request itself');
-  // Retention (retention.test.js) is a second branch, run after this one.
-  assert.deepEqual(next(BEAT, 'Every 30 minutes'), ['Record last success', 'Retention']);
+  // Retention and Merge stats (retention.test.js) are further branches, run after this one.
+  assert.deepEqual(next(BEAT, 'Every 30 minutes'), ['Record last success', 'Retention', 'Merge stats']);
   assert.deepEqual(next(BEAT, 'Record last success'), ['Ping payload']);
   assert.deepEqual(next(BEAT, 'Ping payload'), ['Ping Home Assistant']);
   assert.deepEqual(next(BEAT, 'Ping Home Assistant'), ['Record ping']);

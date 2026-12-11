@@ -41,9 +41,42 @@ test('Retention: a second trigger branch, below the ping chain so v1 runs it las
   assert.equal(n.parameters.operation, 'executeQuery');
   assert.equal(n.credentials.postgres.id, 'triagePostgres01', 'logs in as the triage role');
   const from = BEAT.connections['Every 30 minutes'].main[0].map((l) => l.node);
-  assert.deepEqual(from, ['Record last success', 'Retention']);
+  assert.deepEqual(from, ['Record last success', 'Retention', 'Merge stats']);
   assert.ok(n.position[1] > h.nodeOf(BEAT, 'Record last success').position[1], 'v1 runs branches top to bottom');
   assert.equal(BEAT.connections.Retention, undefined);
+});
+
+// P4c: the merge-stats row. Report only: nothing reads it to alert.
+test('Merge stats: a third branch, last, that upserts the merge-stats row at most once a day', () => {
+  const n = h.nodeOf(BEAT, 'Merge stats');
+  assert.equal(n.type, 'n8n-nodes-base.postgres');
+  assert.equal(n.credentials.postgres.id, 'triagePostgres01', 'logs in as the triage role');
+  assert.ok(n.position[1] > h.nodeOf(BEAT, 'Retention').position[1], 'runs after Retention');
+  assert.equal(BEAT.connections['Merge stats'], undefined, 'nothing after it');
+  const q = statements(n.parameters.query);
+  assert.equal(q, [
+    'INSERT INTO triage.heartbeat AS h (name, last_success, checked, detail)',
+    "VALUES ('merge-stats', now(), now(), triage.merge_stats())",
+    'ON CONFLICT (name) DO UPDATE',
+    '  SET last_success = excluded.last_success, checked = excluded.checked, detail = excluded.detail',
+    "  WHERE h.last_success IS NULL OR h.last_success <= now() - interval '1 day'",
+    'RETURNING h.name;',
+  ].join('\n'));
+  // Nothing alerts on it: the ping payload and the poll heartbeat never read the row.
+  assert.ok(!/merge-stats|merge_stats/.test(h.nodeOf(BEAT, 'Ping payload').parameters.jsCode));
+  assert.ok(!/merge-stats|merge_stats/.test(h.nodeOf(BEAT, 'Record last success').parameters.query));
+});
+
+test('merge_stats: read-only functions over merges, watches and reverts, for 7 and 30 days, with a pinned search_path', () => {
+  const fn = (name) => SCHEMA.slice(SCHEMA.indexOf(`CREATE OR REPLACE FUNCTION triage.${name}(`)).split(/\n\$\$;\n/)[0];
+  const win = fn('merge_stats_window');
+  assert.match(win, /^CREATE OR REPLACE FUNCTION triage\.merge_stats_window\(p_days integer\) RETURNS jsonb\nLANGUAGE sql STABLE SET search_path = pg_catalog, triage\n/);
+  assert.ok(!/SECURITY DEFINER/.test(win), 'runs as the caller: the triage role reads these tables already');
+  assert.ok(!/\b(INSERT|UPDATE|DELETE|TRUNCATE)\b/.test(win), 'read-only');
+  assert.deepEqual(Array.from(new Set(win.match(/triage\.\w+/g))).sort(), ['triage.merge_stats_window', 'triage.merges', 'triage.reverts', 'triage.watches']);
+  assert.match(win, /ARRAY\['class', 'package', 'model', 'approval', 'revert', 'test'\]/);
+  assert.match(win, /WHERE path <> 'approval'/, 'approval counts as a person deciding');
+  assert.match(fn('merge_stats'), /jsonb_build_object\('7d', triage\.merge_stats_window\(7\), '30d', triage\.merge_stats_window\(30\)\)/);
 });
 
 test('Retention: the once-a-day gate claims the retention row and prunes only when it got the claim', () => {

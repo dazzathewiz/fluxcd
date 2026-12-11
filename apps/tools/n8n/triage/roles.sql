@@ -79,12 +79,16 @@ GRANT USAGE ON SEQUENCE triage.runs_id_seq, triage.verdicts_id_seq, triage.watch
 GRANT SELECT ON triage.model_jobs, triage.model_results TO triage;
 REVOKE ALL ON FUNCTION triage.model_claim(text, integer, integer, integer) FROM PUBLIC, triage;
 REVOKE ALL ON FUNCTION triage.model_heartbeat(text, integer) FROM PUBLIC, triage;
-REVOKE ALL ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text) FROM PUBLIC, triage;
+REVOKE ALL ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text, jsonb) FROM PUBLIC, triage;
 REVOKE ALL ON FUNCTION triage.model_queue_sync(jsonb, integer) FROM PUBLIC, triage;
 GRANT EXECUTE ON FUNCTION triage.model_claim(text, integer, integer, integer) TO triage;
 GRANT EXECUTE ON FUNCTION triage.model_heartbeat(text, integer) TO triage;
-GRANT EXECUTE ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text) TO triage;
+GRANT EXECUTE ON FUNCTION triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text, jsonb) TO triage;
 GRANT EXECUTE ON FUNCTION triage.model_queue_sync(jsonb, integer) TO triage;
+-- The heartbeat's daily merge-stats row. Not definer: they read only tables the
+-- role reads already.
+REVOKE ALL ON FUNCTION triage.merge_stats(), triage.merge_stats_window(integer) FROM PUBLIC, triage;
+GRANT EXECUTE ON FUNCTION triage.merge_stats(), triage.merge_stats_window(integer) TO triage;
 
 -- The triage-render CronJob: claims pending requests (FOR UPDATE needs
 -- UPDATE), records the outcome and inserts the two renders. renders has no
@@ -102,7 +106,8 @@ GRANT SELECT, UPDATE ON triage.render_requests TO triage_render;
 GRANT INSERT ON triage.renders TO triage_render;
 
 -- The triage-merge CronJob: reads the watches for its gate, reads and inserts
--- its own merges, and beats through merger_beat(). It reads and writes
+-- its own merges, reads the local-model jobs and results for its model path
+-- (it re-checks them itself), and beats through merger_beat(). It reads and writes
 -- reverts, and a watch's owner-cleared resolution, only through the definer
 -- functions: no right on reverts itself. No UPDATE or DELETE anywhere.
 ALTER ROLE triage_merge WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
@@ -120,6 +125,7 @@ REVOKE ALL ON FUNCTION triage.merger_revert_merged(text, integer, text) FROM PUB
 
 GRANT USAGE ON SCHEMA triage TO triage_merge;
 GRANT SELECT ON triage.watches TO triage_merge;
+GRANT SELECT ON triage.model_jobs, triage.model_results TO triage_merge;
 GRANT SELECT, INSERT ON triage.merges TO triage_merge;
 GRANT USAGE ON SEQUENCE triage.merges_id_seq TO triage_merge;
 GRANT EXECUTE ON FUNCTION triage.merger_beat(boolean, jsonb) TO triage_merge;
