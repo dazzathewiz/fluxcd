@@ -52,7 +52,7 @@ spec:
               limits:
                 memory: 64Mi
           - name: yq
-            image: mikefarah/yq:4.54.3
+            image: mikefarah/yq:4.55.1
             command: ["/bin/sh", "-c", "cp \"$(command -v yq)\" /tools/yq"]
             securityContext:
               allowPrivilegeEscalation: false
