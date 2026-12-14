@@ -151,11 +151,25 @@ function approvalReason(labels, events, files, config, owner) {
 }
 
 // The class path: a Renovate PR, every file under automerge_paths and
-// modified in place, every changed line an image line. A reason, or null.
-function classReason(pr, files, config) {
+// modified in place, every changed line an image line; and the App's low-risk
+// verdict on this head: the low-risk label on the PR as read now, last labeled
+// by the triage App, with no human override on this head. The success status
+// alone is not enough: under model_mode on the App also sets it for a
+// model-approved review PR, and that one must take the model path's re-checks.
+// pr is the fresh PR read; events are read through ctx (memoised), only once
+// the shape fits. A reason, or null.
+async function classReason(pr, files, ctx) {
+  const { config } = ctx;
   if (!config.renovate_logins.includes(pr.user && pr.user.login)) return 'author';
   if (!files.every((f) => under(config.automerge_paths)(f.filename))) return 'paths';
   if (!files.every((f) => f.status === 'modified' && imageOnlyPatch(f.patch))) return 'diff';
+  const lowRisk = config.verdict_labels['low-risk'];
+  if (!labelNames(pr).includes(lowRisk)) return 'class-verdict';
+  const appLogin = rules.appLoginOf(config);
+  const events = await ctx.events(pr.number);
+  const last = lastLabeled(events, lowRisk);
+  if (!last || !last.actor || last.actor.login !== appLogin) return 'class-label-actor';
+  if (rules.findOverride(events, appLogin, rules.managedLabels(config), rules.headSince({}, pr.head && pr.head.sha, events))) return 'class-override';
   return null;
 }
 
@@ -299,7 +313,7 @@ async function evaluateCandidate(pr, ctx) {
     const why = approvalReason(labels, await ctx.events(pr.number), files, config, owner);
     return why ? { reason: why } : { path: 'test' };
   }
-  const cls = classReason(full, files, config);
+  const cls = await classReason(full, files, ctx);
   if (!cls) return { path: 'class' };
   const pkg = packageReason(full, files, labels, config);
   if (pkg.entry && !pkg.reason) return { path: 'package' };

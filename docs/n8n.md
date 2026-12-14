@@ -1221,7 +1221,9 @@ the `triage-schema` initContainer can set the role's password. A test pins that.
    - every changed file listed;
    - **class** (`on`): a `renovate_logins` author, every file under
      `automerge_paths` and modified in place, and every changed line in each
-     patch an `image:`, `tag:`, `newTag:` or `digest:` line;
+     patch an `image:`, `tag:`, `newTag:` or `digest:` line; and the head
+     carries `triage:low-risk`, last labeled by the triage App, with no human
+     override on the head (a model-approved `review` PR takes the model path);
    - **package** (`on`): re-derived from the PR body and files read here, the
      same shape as the [package path](#package-path): one `automerge_packages`
      entry's package, an allowed update type, only that entry's files. On top
