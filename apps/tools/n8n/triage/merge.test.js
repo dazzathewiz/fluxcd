@@ -15,6 +15,9 @@ const N8N = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(N8N, p), 'utf8');
 const CONFIG_TEXT = read('triage/config.yaml');
 const configFor = (mode) => rules.loadConfig(CONFIG_TEXT.replace(/^merge_mode: .*$/m, `merge_mode: "${mode}"`));
+// The same, with model_mode shadow whatever the repo itself runs: the class,
+// approval and package path tests below, without the model path's refusals.
+const shadowFor = (mode) => rules.loadConfig(CONFIG_TEXT.replace(/^merge_mode: .*$/m, `merge_mode: "${mode}"`).replace(/^model_mode: .*$/m, 'model_mode: "shadow"'));
 const REPO = rules.loadConfig(CONFIG_TEXT).repos[0];
 const OWNER = REPO.split('/')[0];
 const BOT = `${OWNER}${m.DRILL_AUTHOR_SUFFIX}`;
@@ -526,29 +529,29 @@ test('class path: every changed line is an image, tag or digest line; one more l
 test('class path: an extra non-image line in the diff skips the PR', async () => {
   const pr = renovatePr(1, { files: [{ filename: 'apps/media/thing/deployment.yaml', status: 'modified',
     patch: '@@ -20,2 +20,2 @@\n-        image: thing/thing:1.2.3\n+        image: thing/thing:1.2.4\n-        replicas: 1\n+        replicas: 3' }] });
-  const r = await runWith('on', [pr]);
+  const r = await runWith('on', [pr], { config: shadowFor('on') });
   assert.equal(r.puts.length, 0);
   assert.equal(skipped(r, 1), 'diff/no-approval');
   // Outside apps/, or not Renovate, the class path is gone too.
-  assert.equal(skipped(await runWith('on', [renovatePr(1, { files: [Object.assign({}, renovatePr(1).files[0], { filename: 'infrastructure/x.yaml' })] })]), 1), 'paths/no-approval');
-  assert.equal(skipped(await runWith('on', [renovatePr(1, { user: { login: 'someone' } })]), 1), 'author/no-approval');
+  assert.equal(skipped(await runWith('on', [renovatePr(1, { files: [Object.assign({}, renovatePr(1).files[0], { filename: 'infrastructure/x.yaml' })] })], { config: shadowFor('on') }), 1), 'paths/no-approval');
+  assert.equal(skipped(await runWith('on', [renovatePr(1, { user: { login: 'someone' } })], { config: shadowFor('on') }), 1), 'author/no-approval');
 });
 
 test('approval path: the last merge label by the owner, no excluded path, not blocked', async () => {
   const human = (extra) => drillPr(1, Object.assign({ head: { sha: sha(1), ref: 'feat/thing', repo: { full_name: REPO } }, user: { login: 'someone' },
     files: [{ filename: 'apps/tools/thing/deployment.yaml', status: 'modified', patch: '@@ -1 +1 @@\n-a: 1\n+a: 2' }] }, extra || {}));
-  const ok = await runWith('on', [human()]);
+  const ok = await runWith('on', [human()], { config: shadowFor('on') });
   assert.equal(merged(ok), 1);
   assert.equal(ok.result.merge.path, 'approval');
   // merge-watched counts as approval too.
-  assert.equal(merged(await runWith('on', [human({ labels: [{ name: 'merge-watched' }], events: [labeled('merge-watched', OWNER, 2)] })])), 1);
+  assert.equal(merged(await runWith('on', [human({ labels: [{ name: 'merge-watched' }], events: [labeled('merge-watched', OWNER, 2)] })], { config: shadowFor('on') })), 1);
   const cases = [
     [{ events: [labeled('merge', OWNER, 2), labeled('merge', 'someone', 3, 99)] }, 'author/approval-actor'],
     [{ files: [{ filename: 'infrastructure/configs/x.yaml', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }] }, 'author/approval-paths'],
     [{ labels: [{ name: 'merge' }, { name: 'triage:blocked' }] }, 'author/blocked'],
   ];
   for (const [extra, reason] of cases) {
-    const r = await runWith('on', [human(extra)]);
+    const r = await runWith('on', [human(extra)], { config: shadowFor('on') });
     assert.equal(r.puts.length, 0, reason);
     assert.equal(skipped(r, 1), reason);
   }
@@ -955,13 +958,43 @@ test('package path: the merger rejects each failing shape even with a success st
     ['draft', tailscalePr(1, { draft: true }), /^draft$/],
   ];
   for (const [name, pr, want] of cases) {
-    const r = await runWith('on', [pr]);
+    const r = await runWith('on', [pr], { config: shadowFor('on') });
     assert.equal(r.puts.length, 0, name);
     assert.match(String(skipped(r, 1)), want, name);
   }
   // Off and test modes never take the package path.
   assert.equal((await runWith('test', [tailscalePr(1)])).puts.length, 0);
   assert.equal((await runWith('off', [tailscalePr(1)])).puts.length, 0);
+});
+
+test('class, approval and package paths under model_mode on: the same PRs stay unmerged, with the model path\'s refusal in the reason', async () => {
+  const on = rules.loadConfig(CONFIG_TEXT.replace(/^merge_mode: .*$/m, 'merge_mode: "on"').replace(/^model_mode: .*$/m, 'model_mode: "on"'));
+  const human = (extra) => drillPr(1, Object.assign({ head: { sha: sha(1), ref: 'feat/thing', repo: { full_name: REPO } }, user: { login: 'someone' },
+    files: [{ filename: 'apps/tools/thing/deployment.yaml', status: 'modified', patch: '@@ -1 +1 @@\n-a: 1\n+a: 2' }] }, extra || {}));
+  const cases = [
+    ['class: an extra non-image line', renovatePr(1, { files: [{ filename: 'apps/media/thing/deployment.yaml', status: 'modified',
+      patch: '@@ -20,2 +20,2 @@\n-        image: thing/thing:1.2.3\n+        image: thing/thing:1.2.4\n-        replicas: 1\n+        replicas: 3' }] }), 'diff/model-no-job/no-approval'],
+    ['class: outside apps/', renovatePr(1, { files: [Object.assign({}, renovatePr(1).files[0], { filename: 'infrastructure/x.yaml' })] }), 'paths/model-no-job/no-approval'],
+    ['class: not Renovate', renovatePr(1, { user: { login: 'someone' } }), 'author/model-author/no-approval'],
+    ['approval: a later merge label by someone else', human({ events: [labeled('merge', OWNER, 2), labeled('merge', 'someone', 3, 99)] }), 'author/model-author/approval-actor'],
+    ['approval: an excluded path', human({ files: [{ filename: 'infrastructure/configs/x.yaml', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }] }), 'author/model-author/approval-paths'],
+    ['approval: blocked', human({ labels: [{ name: 'merge' }, { name: 'triage:blocked' }] }), 'author/model-author/blocked'],
+    ['package: a different chart in the same directory', tailscalePr(1, {
+      body: tsBody('minor', '1.0.0', '1.1.0').replace('[tailscale-operator]', '[other-chart]'),
+      files: [{ filename: 'infrastructure/tailscale/other.yaml', status: 'modified', patch: tsPatch('other-chart', '1.0.0', '1.1.0') }],
+    }), 'paths/model-no-job/no-approval'],
+  ];
+  for (const [name, pr, reason] of cases) {
+    const r = await runWith('on', [pr], { config: on });
+    assert.equal(r.puts.length, 0, name);
+    assert.equal(skipped(r, 1), reason, name);
+  }
+  // The approval and package paths still merge under model_mode on.
+  const ok = await runWith('on', [human()], { config: on });
+  assert.equal(merged(ok), 1);
+  assert.equal(ok.result.merge.path, 'approval');
+  const pkg = await runWith('on', [tailscalePr(1)], { config: on });
+  assert.equal(pkg.result.merge.path, 'package');
 });
 
 test('package path: packageReason checks the patch itself, not only the parsed change', () => {
