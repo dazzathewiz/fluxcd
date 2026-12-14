@@ -29,18 +29,20 @@ const withLine = (text, key, line) => {
   assert.ok(re.test(text), `config.yaml has a ${key} line`);
   return text.replace(re, line);
 };
+// The repo's config with model_mode shadow, whatever the repo itself runs.
+const SHADOW_TEXT = withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "shadow"');
 
 // ------------------------------------------------------------ config
 
-test('config: model_mode is shadow, quoted, with the values the plan sets', () => {
-  assert.match(CONFIG_TEXT, /^model_mode: "shadow"$/m);
-  assert.equal(CONFIG.model_mode, 'shadow');
+test('config: model_mode is on, quoted, with the values the plan sets', () => {
+  assert.match(CONFIG_TEXT, /^model_mode: "on"$/m);
+  assert.equal(CONFIG.model_mode, 'on');
   assert.equal(CONFIG.model_merge_min_confidence, 0.75);
   assert.deepEqual(CONFIG.model_allowed, [{ name: 'qwen3.6:35b-a3b', digest: '0ce5ff81f9ffdf89dd8192ca7b5d34cefd8996a875b3aaaaafaf5c4813569eba' }]);
   assert.deepEqual([CONFIG.model_max_attempts, CONFIG.model_lease_min, CONFIG.model_claim_max, CONFIG.model_diff_max, CONFIG.model_body_max], [3, 30, 3, 15000, 30000]);
 });
 
-test('config: model_mode on is accepted (the repo stays shadow); anything else is rejected', () => {
+test('config: model_mode on is accepted; anything else is rejected', () => {
   assert.equal(rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "on"')).model_mode, 'on');
   assert.throws(() => rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "maybe"')), /model_mode must be one of off, shadow, on/);
   assert.equal(rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"')).model_mode, 'off');
@@ -607,7 +609,7 @@ function seedModel(db, head) {
 
 test('poll: the model rows and model_mode change no GitHub plan and no GitHub request; only reads, plus the diff', async () => {
   const offText = withLine(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"'), 'write_mode', 'write_mode: "off"');
-  const shadowText = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"');
+  const shadowText = withLine(SHADOW_TEXT, 'write_mode', 'write_mode: "off"');
   const a = await poll(h.newDb(), offText);
   const dbB = h.newDb();
   seedModel(dbB, INV.facts.pr.head_sha);
@@ -859,7 +861,7 @@ const planOn = (config, row, o) => {
     pages(x.events || [appEvent('labeled', 'triage:review', 1)]), APPL,
     pctx(config, Object.assign({ model: row === null ? null : rules.modelForHead(row, config) }, x.ctx || {})));
 };
-const SHADOW = CONFIG;
+const SHADOW = rules.loadConfig(SHADOW_TEXT);
 const OFF = rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"'));
 const types = (p) => p.actions.map((a) => `${a.type}${a.name ? ` ${a.name}` : ''}`);
 const commentOf = (p) => (p.actions.find((a) => a.type === 'create_comment' || a.type === 'edit_comment') || {}).body || '';
@@ -874,6 +876,12 @@ test('shadow: every model shape plans byte for byte what no model plans (and wha
     assert.deepEqual(planOn(OFF, null, s), base, JSON.stringify(s));
     for (const row of rows) assert.deepEqual(planOn(SHADOW, row, s), base, JSON.stringify([s, row.result && row.result.verdict, row.job.status]));
   }
+});
+
+test('on: with no model data, every shape plans byte for byte what mode off plans', () => {
+  const shapes = [{}, { state: { labels: ['triage:review', 'merge'] } }, { events: [appEvent('labeled', 'triage:review', 1), appEvent('labeled', 'merge', 2, 'owner')] },
+    { pub: null }, { verdict: 'low-risk' }, { ctx: { r11: Object.assign(rules.r11Summary([], 'on'), { state: 'pending' }) } }];
+  for (const s of shapes) assert.deepEqual(planOn(ON, null, s), planOn(OFF, null, s), JSON.stringify(s));
 });
 
 test('on, merge: the Model review line, triage:model-reviewed, the review verdict kept, and eligible: model review', () => {
@@ -977,6 +985,25 @@ test('on, merge: no-automerge, a stale ruleset, R11 pending or a review label no
   assert.match(odd, /\nSummary: a !-- x -- b # c \[d\] \(https:\/\/e\.test\)\n/);
 });
 
+test('poll, model_mode on: the queue work matches shadow, and with write_mode off only GitHub reads', async () => {
+  const labelsOff = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"');
+  const run = async (mm) => {
+    const db = h.newDb();
+    seedModel(db, INV.facts.pr.head_sha);
+    return Object.assign(await poll(db, withLine(labelsOff, 'model_mode', `model_mode: "${mm}"`)), { db });
+  };
+  const shadow = await run('shadow');
+  const on = await run('on');
+  assert.ok(on.requests.every((q) => q.method === 'GET'), 'no write of any kind');
+  const isDiff = (q) => q.accept === 'application/vnd.github.diff';
+  assert.deepEqual(on.requests.filter(isDiff).map((q) => [q.method, q.url]), [['GET', `${API}/pulls/252`]]);
+  assert.equal(on.db.model_syncs.length, 1);
+  assert.deepEqual(on.db.model_jobs, shadow.db.model_jobs, 'the same jobs queued, superseded and payloads');
+  assert.equal(on.db.model_jobs.find((j) => j.id === 3).status, 'pending');
+  assert.equal(on.db.model_jobs.find((j) => j.id === 2).status, 'superseded', 'the old head');
+  assert.deepEqual(on.db.model_results.map((r) => r.outcome), ['merge', null], 'outcome on the finished result only');
+});
+
 test('poll, model_mode on: the model rows reach the plan; shadow with the same rows plans as off', async () => {
   const labelsOff = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"');
   const run = async (text) => {
@@ -986,7 +1013,7 @@ test('poll, model_mode on: the model rows reach the plan; shadow with the same r
     return poll(db, text);
   };
   const off = await run(withLine(labelsOff, 'model_mode', 'model_mode: "off"'));
-  const shadow = await run(labelsOff);
+  const shadow = await run(withLine(labelsOff, 'model_mode', 'model_mode: "shadow"'));
   const on = await run(withLine(labelsOff, 'model_mode', 'model_mode: "on"'));
   assert.deepEqual(shadow.plans, off.plans);
   assert.notDeepEqual(on.plans, off.plans);
