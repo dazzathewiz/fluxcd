@@ -77,6 +77,9 @@ drift_ignore:
   - rule: "matchDatasources=github-releases matchPackageNames=k3s-io/k3s"
     keys: [versioning]
     reason: "how Renovate reads k3s versions; the triage compares the versions it gets"
+  - rule: "matchDatasources=helm matchPackageNames=reloader"
+    keys: [extractVersion]
+    reason: "how Renovate reads the chart's tags; the triage compares the versions it gets"
   - rule: "matchDatasources=docker matchPackageNames=n8nio/n8n"
     keys: [minimumReleaseAge, schedule]
     reason: "when Renovate opens the PR, not what it may contain"
