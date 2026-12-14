@@ -42,14 +42,19 @@ test('roles.sql grants only what the workflows use, inside the triage schema', (
   assert.ok(revoke >= 0 && revoke < sql.indexOf('GRANT EXECUTE ON FUNCTION triage.prune_runs()'), 'PUBLIC loses EXECUTE before triage gets it');
   // The local-model queue's definer functions, each revoked from PUBLIC first.
   const model = ['triage.model_claim(text, integer, integer, integer)', 'triage.model_heartbeat(text, integer)',
-    'triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text)', 'triage.model_queue_sync(jsonb, integer)'];
+    'triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text, jsonb)', 'triage.model_queue_sync(jsonb, integer)'];
   for (const f of model) {
     const grant = `GRANT EXECUTE ON FUNCTION ${f} TO triage;`;
     assert.ok(grants.includes(grant), grant);
     const rv = sql.indexOf(`REVOKE ALL ON FUNCTION ${f} FROM PUBLIC, triage;`);
     assert.ok(rv >= 0 && rv < sql.indexOf(grant), `PUBLIC loses EXECUTE on ${f} first`);
   }
-  assert.equal(grants.filter((g) => /\bFUNCTION\b/.test(g)).length, 1 + model.length, 'no other function grant');
+  // The heartbeat's merge-stats functions (P4c), revoked from PUBLIC first.
+  const stats = 'GRANT EXECUTE ON FUNCTION triage.merge_stats(), triage.merge_stats_window(integer) TO triage;';
+  assert.ok(grants.includes(stats), stats);
+  const rs = sql.indexOf('REVOKE ALL ON FUNCTION triage.merge_stats(), triage.merge_stats_window(integer) FROM PUBLIC, triage;');
+  assert.ok(rs >= 0 && rs < sql.indexOf(stats), 'PUBLIC loses EXECUTE on merge_stats first');
+  assert.equal(grants.filter((g) => /\bFUNCTION\b/.test(g)).length, 2 + model.length, 'no other function grant');
   assert.match(sql, /NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT/);
   assert.match(sql, /REVOKE ALL ON ALL TABLES IN SCHEMA triage FROM triage;/);
   assert.match(sql, /RAISE EXCEPTION 'TRIAGE_DB_PASSWORD is missing or too short'/);

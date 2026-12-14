@@ -40,8 +40,8 @@ test('config: model_mode is shadow, quoted, with the values the plan sets', () =
   assert.deepEqual([CONFIG.model_max_attempts, CONFIG.model_lease_min, CONFIG.model_claim_max, CONFIG.model_diff_max, CONFIG.model_body_max], [3, 30, 3, 15000, 30000]);
 });
 
-test('config: model_mode on is rejected (not built yet), and so is anything else', () => {
-  assert.throws(() => rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "on"')), /model_mode on is not built yet/);
+test('config: model_mode on is accepted (the repo stays shadow); anything else is rejected', () => {
+  assert.equal(rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "on"')).model_mode, 'on');
   assert.throws(() => rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "maybe"')), /model_mode must be one of off, shadow, on/);
   assert.equal(rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"')).model_mode, 'off');
   // Missing keys: off, with the defaults.
@@ -397,7 +397,7 @@ test('hook: wired claim/heartbeat/result -> Load -> Model hook -> Route -> one d
   assert.deepEqual([0, 1, 2, 3].map((b) => hookNext('Route', b)), [['Respond'], ['Claim jobs'], ['Extend lease'], ['Store result']]);
   assert.match(hookNode('Claim jobs').parameters.query, /^SELECT triage\.model_claim\(\$1, \$2::integer, \$3::integer, \$4::integer\) AS response;$/);
   assert.match(hookNode('Extend lease').parameters.query, /^SELECT triage\.model_heartbeat\(\$1, \$2::integer\) AS response;$/);
-  assert.match(hookNode('Store result').parameters.query, /SELECT triage\.model_submit\(NULLIF\(\$1, ''\)::bigint, [\s\S]*\$9::boolean, NULLIF\(\$10, ''\)\) AS response;$/);
+  assert.match(hookNode('Store result').parameters.query, /SELECT triage\.model_submit\(NULLIF\(\$1, ''\)::bigint, [\s\S]*\$9::boolean, NULLIF\(\$10, ''\), NULLIF\(\$11, ''\)::jsonb\) AS response;$/);
   for (const n of ['Claim jobs', 'Extend lease', 'Store result']) assert.deepEqual(hookNext(n), ['Respond']);
   assert.equal(hookNode('Respond').parameters.responseBody, '={{ JSON.stringify($json.response) }}');
   const code = HOOK.nodes.filter((n) => n.type === 'n8n-nodes-base.code');
@@ -448,9 +448,14 @@ test('hook result: validated, then stored by model_submit with the checked field
   assert.equal(ok.next, 'Store result');
   assert.deepEqual(ok.args.slice(0, 6), ['7', 'f'.repeat(64), MODEL.name, MODEL.digest, 'review', '0.8']);
   assert.deepEqual(JSON.parse(ok.args[6]), [{ code: 'api-change', evidence: LINE, kept: true }]);
-  assert.deepEqual(ok.args.slice(7), ['API tokens change format.', true, '']);
+  assert.deepEqual(ok.args.slice(7), ['API tokens change format.', true, '', ''], 'no resolve: the eleventh argument is empty');
+  const withResolve = runHook('result', BODY({ resolve: ['  Check the token format in the client.  ', 'Re-run the intake script.'] }), { job });
+  assert.equal(withResolve.args[8], true);
+  assert.deepEqual(JSON.parse(withResolve.args[10]), ['Check the token format in the client.', 'Re-run the intake script.'], 'trimmed');
+  const badResolve = runHook('result', BODY({ resolve: 'not a list' }), { job });
+  assert.deepEqual(badResolve.args.slice(8), [false, 'bad-schema', '']);
   const stale = runHook('result', BODY({ head_sha: SHA('b') }), { job });
-  assert.deepEqual(stale.args.slice(8), [false, 'stale-head']);
+  assert.deepEqual(stale.args.slice(8, 10), [false, 'stale-head']);
   const missing = runHook('result', BODY(), { job: null });
   assert.deepEqual([missing.args[0], missing.args[8], missing.args[9]], ['', false, 'bad-lease']);
   // The Load result node reads only a numeric job id.
@@ -759,4 +764,240 @@ test('heartbeat: records the queue counts and the last result in its detail, and
   assert.match(q, /'pending', count\(\*\) FILTER \(WHERE status = 'pending'\),\n\s+'claimed', count\(\*\) FILTER \(WHERE status = 'claimed'\),\n\s+'failed', count\(\*\) FILTER \(WHERE status = 'failed'\),\n\s+'last_received', \(SELECT max\(received\) FROM triage\.model_results\)/);
   assert.match(q, /detail = excluded\.detail/);
   assert.ok(!/model/.test(h.nodeOf(beat, 'Ping payload').parameters.jsCode), 'no alert on the laptop sleeping');
+});
+
+// ------------------------------------------------------------ P4c: resolve, the current payload, model_mode on
+
+test('validate: resolve is optional, 0 to 3 strings of 1 to 200 characters once trimmed; any other shape is bad-schema', () => {
+  assert.equal(check().resolve, null, 'absent: still valid, nothing stored');
+  assert.equal(check().valid, true);
+  assert.deepEqual(check({ resolve: [] }).resolve, []);
+  const ok = check({ resolve: ['  Check the token format.  ', 'x', 'y'.repeat(200)] });
+  assert.equal(ok.valid, true);
+  assert.deepEqual(ok.resolve, ['Check the token format.', 'x', 'y'.repeat(200)]);
+  for (const bad of [['a', 'b', 'c', 'd'], ['   '], [''], ['z'.repeat(201)], [1], 'text', {}, null, [['a']]]) {
+    const r = check({ resolve: bad });
+    assert.deepEqual([r.valid, r.reject_reason, r.resolve], [false, 'bad-schema', null], JSON.stringify(bad));
+  }
+  // resolve never changes the outcome.
+  const res = (o) => Object.assign({ valid: true, verdict: 'low', confidence: 0.9 }, o || {});
+  const job = { status: 'done', truncated: false };
+  const pr = { verdict: 'review', r11_pending: false };
+  assert.equal(rules.modelOutcome(res({ resolve: ['Do this first.'] }), job, CONFIG, pr), rules.modelOutcome(res(), job, CONFIG, pr));
+});
+
+const ON_TEXT = withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "on"');
+const ON = rules.loadConfig(ON_TEXT);
+const PSHA = (c) => c.repeat(64);
+const headRow = (res, job) => ({
+  job: Object.assign({ id: 3, payload_sha: PSHA('b'), status: 'done', truncated: false }, job || {}),
+  result: res === null ? null : Object.assign({
+    job_id: 3, payload_sha: PSHA('b'), valid: true, verdict: 'low', confidence: 0.9,
+    reasons: [{ code: 'patch-only', evidence: 'The label editor keeps its zoom level.', kept: true }, { code: 'no-api-change', evidence: 'x', kept: false, why: 'too-short' }],
+    summary: 'Bug fixes only.', resolve: ['Open a part image after rollout.'],
+  }, res || {}),
+});
+
+test('current payload: the outcome comes only from the head\'s latest job; an older payload\'s result is never used', () => {
+  assert.deepEqual(rules.modelForHead(headRow(), ON), {
+    outcome: 'merge', failed: false, valid: true, verdict: 'low', confidence: 0.9, codes: ['patch-only'],
+    summary: 'Bug fixes only.', resolve: ['Open a part image after rollout.'],
+  });
+  // A merge result on payload A, and a pending job on payload B: no model outcome.
+  const db = h.newDb();
+  const head = SHA('c');
+  db.model_jobs.push(
+    { id: 1, repo: 'o/r', pr: 9, head_sha: head, payload_sha: PSHA('a'), payload: 'A', truncated: false, status: 'superseded' },
+    { id: 2, repo: 'o/r', pr: 9, head_sha: head, payload_sha: PSHA('b'), payload: 'B', truncated: false, status: 'pending' },
+  );
+  db.model_results.push({ id: 1, job_id: 1, valid: true, verdict: 'low', confidence: 0.95, reject_reason: null, outcome: 'merge' });
+  const row = h.modelHeads(db)[`o/r#9@${head}`];
+  assert.equal(row.job.id, 2);
+  assert.equal(rules.modelForHead(row, ON), null, 'no outcome while the current payload\'s job is open');
+  assert.equal(db.model_results[0].outcome, 'merge', 'the older result keeps its recorded outcome');
+  // The same once the newer job is done with no result, or claimed, or superseded.
+  for (const status of ['claimed', 'superseded']) assert.equal(rules.modelForHead(headRow(null, { status }), ON), null, status);
+  assert.equal(rules.modelForHead(headRow(null), ON), null);
+  // A result whose job or payload isn't the latest one is not used.
+  assert.equal(rules.modelForHead(headRow({ job_id: 2 }), ON), null);
+  assert.equal(rules.modelForHead(headRow({ payload_sha: PSHA('a') }), ON), null);
+  // Escalations: a failed job, evidence-not-found, a block, a low under the floor, a cut payload.
+  assert.deepEqual(rules.modelForHead(headRow(null, { status: 'failed' }), ON).outcome, 'escalate');
+  assert.equal(rules.modelForHead(headRow(null, { status: 'failed' }), ON).failed, true);
+  assert.equal(rules.modelForHead(headRow({ valid: false }), ON).outcome, 'escalate');
+  assert.equal(rules.modelForHead(headRow({ verdict: 'block' }), ON).outcome, 'escalate');
+  assert.equal(rules.modelForHead(headRow({ confidence: 0.74 }), ON).outcome, 'escalate');
+  assert.equal(rules.modelForHead(headRow({}, { truncated: true }), ON).outcome, 'escalate');
+  assert.equal(rules.modelForHead(undefined, ON), null);
+});
+
+// planPublish in model_mode on. A Renovate image bump at review, published
+// at review on this head by an earlier run.
+const RS = 'r1.c1';
+const APPL = rules.appLoginOf(CONFIG);
+const HEADP = SHA('c');
+const pages = (body) => [{ statusCode: 200, headers: {}, body }];
+const appEvent = (ev, name, t, actor) => ({ id: t, event: ev, label: { name }, actor: { login: actor || APPL }, created_at: new Date(Date.UTC(2026, 11, 1, 0, t)).toISOString() });
+const AM_FACTS = {
+  author: 'renovate[bot]', files: ['apps/tools/inventory/deployment.yaml'],
+  file_items: [{ filename: 'apps/tools/inventory/deployment.yaml', previous_filename: null, status: 'modified' }], files_complete: true,
+  changes: [{ kind: 'image', update: 'minor', package: 'inventree/inventree', datasource: 'docker', versionOnly: true }],
+  table: [{ package: 'inventree/inventree', update: 'minor' }],
+};
+const pstate = (o) => Object.assign({
+  repo: 'o/r', number: 252, head_sha: HEADP, state: 'open', labels: ['triage:review'], repo_labels: ['triage:review', 'triage:deep-review'],
+  since: null, comments: { stored_id: null, stored: null, list: pages([]) },
+}, o || {});
+const PUB = { verdict: 'review', ruleset: RS, label: 'triage:review', status_state: 'pending', automerge_state: 'failure', automerge_description: rules.AUTOMERGE_DESCRIPTIONS.verdict };
+const pctx = (config, o) => Object.assign({
+  config, healthy: true, patterns: ['/example-private-term/'], app_id: '4242', installation_id: '77', r11: rules.r11Summary([], config.r11_mode),
+  automerge: { facts: AM_FACTS, owner: 'owner', current_ruleset: RS, head_recorded_at: '2026-11-30T00:00:00Z', now: '2026-12-01T00:00:00Z' },
+}, o || {});
+const planOn = (config, row, o) => {
+  const x = o || {};
+  return rules.planPublish(pstate(x.state), { verdict: x.verdict || 'review', reasons: [], ruleset: RS }, x.pub === undefined ? PUB : x.pub,
+    pages(x.events || [appEvent('labeled', 'triage:review', 1)]), APPL,
+    pctx(config, Object.assign({ model: row === null ? null : rules.modelForHead(row, config) }, x.ctx || {})));
+};
+const SHADOW = CONFIG;
+const OFF = rules.loadConfig(withLine(CONFIG_TEXT, 'model_mode', 'model_mode: "off"'));
+const types = (p) => p.actions.map((a) => `${a.type}${a.name ? ` ${a.name}` : ''}`);
+const commentOf = (p) => (p.actions.find((a) => a.type === 'create_comment' || a.type === 'edit_comment') || {}).body || '';
+
+test('shadow: every model shape plans byte for byte what no model plans (and what mode off plans)', () => {
+  const rows = [headRow(), headRow({ verdict: 'block' }), headRow(null, { status: 'failed' }), headRow({ valid: false }), headRow(null, { status: 'pending' }),
+    headRow({ summary: 'mentions example-private-term' })];
+  const shapes = [{}, { state: { labels: ['triage:review', 'merge'] } }, { events: [appEvent('labeled', 'triage:review', 1), appEvent('labeled', 'merge', 2, 'owner')] },
+    { pub: null }, { verdict: 'low-risk' }, { ctx: { r11: Object.assign(rules.r11Summary([], 'on'), { state: 'pending' }) } }];
+  for (const s of shapes) {
+    const base = planOn(SHADOW, null, s);
+    assert.deepEqual(planOn(OFF, null, s), base, JSON.stringify(s));
+    for (const row of rows) assert.deepEqual(planOn(SHADOW, row, s), base, JSON.stringify([s, row.result && row.result.verdict, row.job.status]));
+  }
+});
+
+test('on, merge: the Model review line, triage:model-reviewed, the review verdict kept, and eligible: model review', () => {
+  const p = planOn(ON, headRow());
+  assert.equal(p.verdict, 'review');
+  assert.deepEqual(types(p), ['create_comment', 'ensure_label triage:model-reviewed', 'add_label triage:model-reviewed', 'set_automerge_status']);
+  assert.deepEqual(p.automerge, { state: 'success', context: 'pr-triage/automerge-eligible', description: 'eligible: model review' });
+  const body = commentOf(p);
+  assert.match(body, /\n\*\*Model review:\*\* `merge`, verdict `low`, confidence 0\.90; reasons `patch-only`\.\n\nSummary: Bug fixes only\.\n\nTo resolve:\n- Open a part image after rollout\.\n/);
+  assert.ok(body.startsWith(rules.publishMarker(HEADP, RS, 'review')));
+  // The next run, with the label on: nothing but what changed.
+  const again = planOn(ON, headRow(), { state: { labels: ['triage:review', 'triage:model-reviewed'] }, pub: Object.assign({}, PUB, { automerge_state: 'success', automerge_description: 'eligible: model review' }) });
+  assert.deepEqual(types(again), ['create_comment']);
+  // The label goes once the current payload has no outcome (a new job is pending).
+  const gone = planOn(ON, headRow(null, { status: 'pending' }), { state: { labels: ['triage:review', 'triage:model-reviewed'] } });
+  assert.deepEqual(types(gone), ['create_comment', 'remove_label triage:model-reviewed'], 'the status is already the verdict failure');
+  assert.equal(gone.automerge.description, rules.AUTOMERGE_DESCRIPTIONS.verdict);
+  assert.ok(!/Model review/.test(commentOf(gone)));
+});
+
+test('on, merge result on payload A with a pending job on payload B: no model outcome, the PR stays review', () => {
+  const db = h.newDb();
+  db.model_jobs.push(
+    { id: 1, repo: 'o/r', pr: 252, head_sha: HEADP, payload_sha: PSHA('a'), payload: 'A', truncated: false, status: 'superseded' },
+    { id: 2, repo: 'o/r', pr: 252, head_sha: HEADP, payload_sha: PSHA('b'), payload: 'B', truncated: false, status: 'pending' },
+  );
+  db.model_results.push({ id: 1, job_id: 1, valid: true, verdict: 'low', confidence: 0.95, reasons: [], reject_reason: null, outcome: 'merge' });
+  const p = planOn(ON, h.modelHeads(db)[`o/r#252@${HEADP}`]);
+  assert.deepEqual([p.verdict, p.automerge.state, p.automerge.description], ['review', 'failure', rules.AUTOMERGE_DESCRIPTIONS.verdict]);
+  assert.deepEqual(p, planOn(ON, null), 'exactly as with no model data');
+});
+
+test('on, escalate: deep-review with the usual reset (new comment, merge labels off), the reasons and resolve items shown', () => {
+  const blockRow = headRow({ verdict: 'block', confidence: 0.8, reasons: [{ code: 'breaking-api', evidence: 'The REST API drops the v1 endpoints.', kept: true }], resolve: ['Update the intake script first.', 'Check the dependants.'] });
+  const p = planOn(ON, blockRow, { state: { labels: ['triage:review', 'merge'] }, events: [appEvent('labeled', 'triage:review', 1)] });
+  assert.equal(p.verdict, 'deep-review');
+  assert.equal(p.triaged_verdict, 'deep-review');
+  assert.deepEqual(types(p), ['create_comment', 'set_status', 'remove_label triage:review', 'remove_label merge', 'add_label triage:deep-review',
+    'ensure_label triage:model-reviewed', 'add_label triage:model-reviewed', 'set_automerge_status']);
+  const body = commentOf(p);
+  assert.ok(body.startsWith(rules.publishMarker(HEADP, RS, 'deep-review')));
+  assert.match(body, /\n- model review: escalate\n/);
+  assert.match(body, /\*\*Model review:\*\* `escalate`, verdict `block`, confidence 0\.80; reasons `breaking-api`\./);
+  assert.match(body, /To resolve:\n- Update the intake script first\.\n- Check the dependants\./);
+  assert.equal(p.automerge.state, 'failure');
+  // A failed job escalates too.
+  const failed = planOn(ON, headRow(null, { status: 'failed' }));
+  assert.equal(failed.verdict, 'deep-review');
+  assert.match(commentOf(failed), /\*\*Model review:\*\* `escalate`: the model review failed/);
+  // Once published at deep-review, a later run keeps it (rule 2), with or without the model.
+  const later = planOn(ON, null, { pub: Object.assign({}, PUB, { verdict: 'deep-review', label: 'triage:deep-review' }), state: { labels: ['triage:deep-review'] } });
+  assert.equal(later.verdict, 'deep-review');
+});
+
+test('on, a human override on the head: the line is shown and nothing else changes', () => {
+  const events = [appEvent('labeled', 'triage:review', 1), appEvent('labeled', 'merge-watched', 2, 'owner')];
+  for (const row of [headRow(), headRow({ verdict: 'block' }), headRow(null, { status: 'failed' })]) {
+    const p = planOn(ON, row, { events, state: { labels: ['triage:review', 'merge-watched'] } });
+    const none = planOn(ON, null, { events, state: { labels: ['triage:review', 'merge-watched'] } });
+    assert.equal(p.human_override, true);
+    assert.equal(p.verdict, 'review');
+    assert.deepEqual(types(p), types(none));
+    assert.deepEqual(p.automerge, none.automerge);
+    assert.match(commentOf(p), /\*\*Model review:\*\*/);
+    assert.ok(!/Model review/.test(commentOf(none)));
+  }
+  // An existing comment is edited to show the line, even under the override.
+  const stored = { id: 5001, body: rules.renderTriageComment({ head_sha: HEADP, ruleset: RS, verdict: 'review', triaged_verdict: 'review', reasons: [], override: true }, ON), user: { login: APPL }, performed_via_github_app: { slug: ON.app_slug } };
+  const p = planOn(ON, headRow(), { events, state: { labels: ['triage:review', 'merge-watched'], comments: { stored_id: null, stored: null, list: pages([stored]) } } });
+  assert.deepEqual(types(p).filter((t) => /comment/.test(t)), ['edit_comment']);
+  // A person adding or removing triage:model-reviewed is itself an override.
+  const byHand = planOn(ON, headRow(), { events: [appEvent('labeled', 'triage:review', 1), appEvent('unlabeled', 'triage:model-reviewed', 3, 'owner')] });
+  assert.deepEqual([byHand.human_override, byHand.override_label], [true, 'triage:model-reviewed']);
+  assert.ok(!types(byHand).some((t) => /label/.test(t)));
+});
+
+test('on, merge: no-automerge, a stale ruleset, R11 pending or a review label not the App\'s fail the status; free text that hits a pattern is dropped', () => {
+  const am = (o) => planOn(ON, headRow(), o).automerge;
+  assert.equal(am({ state: { labels: ['triage:review', 'no-automerge'] } }).description, rules.AUTOMERGE_DESCRIPTIONS['no-automerge']);
+  assert.equal(am({ ctx: { automerge: Object.assign({}, pctx(ON).automerge, { current_ruleset: 'r2.c2' }) } }).description, rules.AUTOMERGE_DESCRIPTIONS.ruleset);
+  assert.equal(am({ ctx: { r11: Object.assign(rules.r11Summary([], 'on'), { state: 'pending' }) } }).description, 'not eligible: rendered-chart diff not finished');
+  assert.equal(am({ pub: Object.assign({}, PUB, { label: null }) }).description, rules.AUTOMERGE_DESCRIPTIONS['model-label']);
+  assert.equal(am({ state: { labels: [] } }).description, rules.AUTOMERGE_DESCRIPTIONS['model-label']);
+  // A draft: automergeStatus fails it (planPublish skips drafts before any status).
+  const tri = { verdict: 'review', ruleset: RS, current_ruleset: RS, published_verdict: 'review', published_label: 'triage:review', changes: [], r11: rules.r11Summary([], 'on'), model: rules.modelForHead(headRow(), ON) };
+  const pr = Object.assign({}, AM_FACTS, { head_sha: HEADP, labels: ['triage:review'], draft: true, since: null });
+  assert.equal(rules.automergeStatus(pr, tri, [], ON, 'owner').description, rules.AUTOMERGE_DESCRIPTIONS.draft);
+  assert.equal(rules.automergeStatus(Object.assign({}, pr, { draft: false }), tri, [], ON, 'owner').path, 'model');
+  assert.equal(rules.automergeStatus(Object.assign({}, pr, { draft: false }), tri, [], SHADOW, 'owner').path, null, 'shadow never takes the model path');
+  assert.equal(rules.automergeStatus(Object.assign({}, pr, { draft: false, author: 'someone' }), tri, [], ON, 'owner').path, null, 'Renovate PRs only');
+  // A redaction hit in the summary or a resolve item drops all free text, keeping the codes and outcome.
+  for (const res of [{ summary: 'Touches example-private-term.' }, { resolve: ['ok', 'see example-private-term'] }]) {
+    const p = planOn(ON, headRow(res));
+    assert.equal(p.action, 'publish');
+    const body = commentOf(p);
+    assert.match(body, /\*\*Model review:\*\* `merge`, verdict `low`, confidence 0\.90; reasons `patch-only`\. Summary withheld\.\n/);
+    assert.ok(!/example-private-term|Summary: |To resolve/.test(body));
+  }
+  // Free text is one plain line: no HTML, no backticks, no link syntax.
+  const odd = commentOf(planOn(ON, headRow({ summary: 'a <!-- x --> `b`\n\n# c [d](https://e.test)' })));
+  assert.match(odd, /\nSummary: a !-- x -- b # c \[d\] \(https:\/\/e\.test\)\n/);
+});
+
+test('poll, model_mode on: the model rows reach the plan; shadow with the same rows plans as off', async () => {
+  const labelsOff = withLine(CONFIG_TEXT, 'write_mode', 'write_mode: "off"');
+  const run = async (text) => {
+    const db = h.newDb();
+    seedModel(db, INV.facts.pr.head_sha);
+    Object.assign(db.model_results[0], { reasons: [{ code: 'patch-only', evidence: 'The label editor keeps its zoom level after a save.', kept: true }], summary: 'Fixes only.' });
+    return poll(db, text);
+  };
+  const off = await run(withLine(labelsOff, 'model_mode', 'model_mode: "off"'));
+  const shadow = await run(labelsOff);
+  const on = await run(withLine(labelsOff, 'model_mode', 'model_mode: "on"'));
+  assert.deepEqual(shadow.plans, off.plans);
+  assert.notDeepEqual(on.plans, off.plans);
+  assert.equal(on.plans[0].verdict, 'review');
+  assert.ok(on.plans[0].actions.some((a) => a.type === 'add_label' && a.name === 'triage:model-reviewed'));
+  assert.match(on.plans[0].actions.find((a) => a.type === 'create_comment').body, /\*\*Model review:\*\* `merge`/);
+  // Start run's SQL: the latest job per head only, and the ETag skip in mode on only.
+  const sql = h.nodeOf(h.POLL, 'Start run').parameters.query;
+  assert.match(sql, /SELECT DISTINCT ON \(repo, pr, head_sha\) id, repo, pr, head_sha, payload_sha, status, truncated\n\s+FROM triage\.model_jobs WHERE created > now\(\) - interval '30 days'\n\s+ORDER BY repo, pr, head_sha, id DESC\) j\) AS model_heads/);
+  assert.match(sql, /WHERE r\.job_id = j\.id AND r\.payload_sha = j\.payload_sha AND \(r\.valid OR r\.reject_reason = 'evidence-not-found'\)\n\s+ORDER BY r\.valid DESC, r\.id DESC LIMIT 1/);
+  assert.match(sql, /OR \(\(E'\\n' \|\| cfg\.body\) ~ E'\\nmodel_mode:\[ \\t\]\*"on"'\n\s+AND EXISTS \(SELECT 1 FROM triage\.model_results mr\n\s+WHERE mr\.repo = repos\.repo AND mr\.received > \(SELECT started FROM last\)\)\)/);
+  // The Triage node reads model_heads only in mode on.
+  assert.match(h.nodeOf(h.POLL, 'Triage').parameters.jsCode, /const model = config\.model_mode === 'on' \? modelForHead\(\(first\.model_heads \|\| \{\}\)\[key\], config\) : null;/);
 });

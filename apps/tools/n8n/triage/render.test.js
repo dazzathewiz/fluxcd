@@ -508,7 +508,8 @@ test('poll SQL: Renders reads one head SHA and sends docs only without a stored 
   assert.match(r, /c ->> 'id' = rq\.id::text AND c ->> 'status' = rq\.status AND c ->> 'state' = 'done'/);
   assert.ok(!/\b(INSERT|UPDATE|DELETE)\b/.test(r), 'read-only');
   const s = squash(node('Start run').parameters.query);
-  assert.match(s, /CASE WHEN EXISTS \(SELECT 1 FROM triage\.render_requests rq WHERE rq\.repo = repos\.repo AND rq\.finished > \(SELECT started FROM last\)\) THEN NULL ELSE \(SELECT list_etags ->> repos\.repo FROM last\) END AS list_etag/);
+  // P4c adds an OR for a local-model result in model_mode on (model.test.js pins it).
+  assert.match(s, /CASE WHEN EXISTS \(SELECT 1 FROM triage\.render_requests rq WHERE rq\.repo = repos\.repo AND rq\.finished > \(SELECT started FROM last\)\) (?:OR \(.*?\) )?THEN NULL ELSE \(SELECT list_etags ->> repos\.repo FROM last\) END AS list_etag/);
   // Renders runs before the Triage branch, and the queue before Finish run.
   const ys = (names) => names.map((n) => node(n).position[1]);
   const kids = h.POLL.connections['PR read URLs'].main[0].map((l) => l.node);

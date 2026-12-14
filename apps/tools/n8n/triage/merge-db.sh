@@ -4,7 +4,9 @@
 #   read    writes $WORK/gate.json: every watch (targets as ids, the
 #           watcher's resolution and action), the last week's merges plus
 #           any a failing watch names, and the reverts, for merge.js's rails
-#           gate and auto-revert.
+#           gate and auto-revert; and, for its model path, each head's latest
+#           local-model job (with its payload once done) and that job's
+#           result rows. Never the results' valid flag: merge.js re-checks.
 #   record  reads $WORK/result.json: inserts its merge, if any; records an
 #           owner-cleared resolution, a revert try and a merged revert
 #           through the definer functions; and beats through
@@ -45,7 +47,19 @@ SELECT json_build_object(
   'reverts', (SELECT coalesce(json_agg(json_build_object(
       'repo', r.repo, 'pr', r.pr, 'merge_sha', r.merge_sha, 'watch_id', r.watch_id, 'revert_pr', r.revert_pr,
       'error', r.error, 'attempts', r.attempts, 'merged_at', r.merged_at) ORDER BY r.id), '[]'::json)
-    FROM triage.merger_reverts() r));
+    FROM triage.merger_reverts() r),
+  'model_jobs', (SELECT coalesce(json_agg(json_build_object(
+      'id', j.id, 'repo', j.repo, 'pr', j.pr, 'head_sha', j.head_sha, 'payload_sha', j.payload_sha,
+      'truncated', j.truncated, 'status', j.status,
+      'payload', CASE WHEN j.status = 'done' THEN j.payload END) ORDER BY j.id), '[]'::json)
+    FROM (SELECT DISTINCT ON (repo, pr, head_sha) * FROM triage.model_jobs
+          WHERE created > now() - interval '30 days' ORDER BY repo, pr, head_sha, id DESC) j),
+  'model_results', (SELECT coalesce(json_agg(json_build_object(
+      'id', r.id, 'job_id', r.job_id, 'payload_sha', r.payload_sha, 'verdict', r.verdict, 'confidence', r.confidence,
+      'reasons', r.reasons, 'model', r.model, 'model_digest', r.model_digest, 'reject_reason', r.reject_reason) ORDER BY r.id), '[]'::json)
+    FROM triage.model_results r
+    WHERE r.job_id IN (SELECT DISTINCT ON (repo, pr, head_sha) id FROM triage.model_jobs
+                       WHERE created > now() - interval '30 days' ORDER BY repo, pr, head_sha, id DESC)));
 SQL
   mv "$WORK/gate.json.tmp" "$WORK/gate.json"
   log "merge: gate rows read"

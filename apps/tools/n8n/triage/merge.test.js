@@ -102,6 +102,11 @@ function stub(prs, opts) {
       if (!req.url.includes('page=2')) return ok(list.slice(0, 1), { link: `<${API}/repos/${REPO}/pulls?page=2>; rel="next"` });
       return ok(list.slice(1));
     }
+    if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/)) && req.method === 'GET' && req.headers.Accept === 'application/vnd.github.diff') {
+      const x = by(Number(mm[1]));
+      return { status: 200, headers: {}, body: null, text: x.diff || '' };
+    }
+    if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/))) return ok(by(Number(mm[1])).comments || []);
     if ((mm = p.match(/^\/repos\/[^/]+\/[^/]+\/pulls\/(\d+)$/)) && req.method === 'GET') {
       const x = by(Number(mm[1]));
       return ok({
@@ -137,7 +142,7 @@ async function runWith(mode, prs, opts) {
   const s = stub(prs, o);
   const logs = [];
   const result = await m.run({
-    config: configFor(mode), gate: o.gate || OPEN_GATE, env: o.env || ENV, http: s.http, now: NOW,
+    config: o.config || configFor(mode), gate: o.gate || OPEN_GATE, env: o.env || ENV, http: s.http, now: NOW,
     dryRun: !!o.dryRun, log: (l) => logs.push(l),
   });
   return { result, calls: s.calls, logs, puts: s.calls.filter((c) => c.method === 'PUT') };
@@ -549,6 +554,122 @@ test('approval path: the last merge label by the owner, no excluded path, not bl
   }
 });
 
+// ------------------------------------------------------ on mode: the model path
+
+const modelConfig = (mm, extra) => rules.loadConfig(CONFIG_TEXT.replace(/^merge_mode: .*$/m, 'merge_mode: "on"').replace(/^model_mode: .*$/m, `model_mode: "${mm}"`) + (extra || ''));
+const MODEL_ON = modelConfig('on');
+const ALLOWED = MODEL_ON.model_allowed[0];
+const QUOTE = 'The label editor keeps its zoom level after a save.';
+// A Renovate bump with a non-image line (no class path), published at review
+// by the triage App on this head, with no merge label (no approval path).
+function modelPr(n, extra) {
+  const head = sha(n);
+  const patch = '@@ -20,2 +20,2 @@\n-        image: thing/thing:1.2.3\n+        image: thing/thing:1.2.4\n-        replicas: 1\n+        replicas: 2';
+  const files = [{ filename: 'apps/media/thing/deployment.yaml', status: 'modified', patch }];
+  return renovatePr(n, Object.assign({
+    title: `Update thing/thing to v1.2.4 (${n})`, body: `Release notes.\n\n${QUOTE}\n`, labels: [{ name: 'triage:review' }], files,
+    diff: `diff --git a/apps/media/thing/deployment.yaml b/apps/media/thing/deployment.yaml\n--- a/apps/media/thing/deployment.yaml\n+++ b/apps/media/thing/deployment.yaml\n${patch}\n`,
+    events: [labeled('triage:review', TRIAGE_APP, n + 1, n * 100)],
+    comments: [{ id: n * 1000, user: { login: TRIAGE_APP }, performed_via_github_app: { slug: 'dtw-pr-triage' },
+      body: `${rules.publishMarker(head, 'r1.c1', 'review')}\n**PR triage:** review` }],
+  }, extra || {}));
+}
+// The gate rows the poll would have written for that PR: its job (payload
+// rebuilt the way the merger rebuilds it) and one low result.
+function modelGate(pr, job, row, more) {
+  const built = rules.modelPayloadFor({ title: pr.title, body: pr.body, user_login: pr.user.login, files: pr.files, diff: pr.diff }, MODEL_ON);
+  const j = Object.assign({ id: 7, repo: REPO, pr: pr.number, head_sha: pr.head.sha, payload_sha: built.payload_sha, truncated: false, status: 'done', payload: built.payload }, job || {});
+  const r = Object.assign({ id: 70, job_id: j.id, payload_sha: j.payload_sha, verdict: 'low', confidence: 0.9, reasons: [{ code: 'patch-only', evidence: QUOTE }],
+    model: ALLOWED.name, model_digest: `sha256:${ALLOWED.digest}`, reject_reason: null }, row || {});
+  return Object.assign({}, OPEN_GATE, { model_jobs: [j].concat((more || {}).jobs || []), model_results: [r].concat((more || {}).results || []) });
+}
+const runModel = (pr, gate, mm) => runWith('on', [pr], { config: modelConfig(mm || 'on'), gate: gate || modelGate(pr) });
+
+test('model path: model_mode on, every check re-derived, merges squash on the head and records path model', async () => {
+  const pr = modelPr(1);
+  const r = await runModel(pr);
+  assert.equal(merged(r), 1);
+  assert.deepEqual(r.puts[0].body, { sha: sha(1), merge_method: 'squash' });
+  assert.equal(r.result.merge.path, 'model');
+  // It read the diff itself, and the PR's comments and label events.
+  assert.ok(r.calls.some((c) => c.url.endsWith(`/pulls/1`) && c.method === 'GET'));
+  assert.ok(r.calls.some((c) => /\/issues\/1\/comments/.test(c.url)));
+  // The same PR in shadow or off: no model merge (approval path missing).
+  for (const mm of ['shadow', 'off']) {
+    const x = await runModel(pr, null, mm);
+    assert.equal(x.puts.length, 0, mm);
+    assert.equal(skipped(x, 1), 'diff/no-approval');
+  }
+});
+
+test('model path: refuses each failing shape even with an App success status', async () => {
+  const pr = modelPr(1);
+  const cases = [
+    // A tampered row: whatever its stored flags say, the evidence is matched again.
+    ['tampered row', modelGate(pr, null, { valid: true, kept: true, confidence: 0.95, reasons: [{ code: 'patch-only', evidence: 'A sentence that appears nowhere in the payload at all.', kept: true }] }), 'model-evidence'],
+    ['result on an older payload, newer job pending', modelGate(pr, null, null, { jobs: [{ id: 8, repo: REPO, pr: 1, head_sha: sha(1), payload_sha: 'b'.repeat(64), truncated: false, status: 'pending' }] }), 'model-job-not-done'],
+    ['result on an older payload, newer job done with no result', modelGate(pr, null, null, { jobs: [{ id: 8, repo: REPO, pr: 1, head_sha: sha(1), payload_sha: 'b'.repeat(64), truncated: false, status: 'done', payload: 'B' }] }), 'model-no-result'],
+    ['truncated job', modelGate(pr, { truncated: true }), 'model-truncated'],
+    ['disallowed digest', modelGate(pr, null, { model_digest: `sha256:${'0'.repeat(64)}` }), 'model-not-allowed'],
+    ['disallowed model', modelGate(pr, null, { model: 'another:7b' }), 'model-not-allowed'],
+    ['confidence 0.74', modelGate(pr, null, { confidence: 0.74 }), 'model-confidence'],
+    ['verdict block', modelGate(pr, null, { verdict: 'block' }), 'model-verdict'],
+    ['a rejected row only', modelGate(pr, null, { reject_reason: 'bad-schema' }), 'model-no-result'],
+    ['two rows claim the job', modelGate(pr, null, null, { results: [{ id: 71, job_id: 7, payload_sha: modelGate(pr).model_jobs[0].payload_sha, verdict: 'low', confidence: 0.9, reasons: [], model: ALLOWED.name, model_digest: ALLOWED.digest, reject_reason: null }] }), 'model-ambiguous'],
+    ['no job', Object.assign({}, OPEN_GATE), 'model-no-job'],
+    ['the stored payload is not this PR\'s', modelGate(pr, { payload: modelGate(pr).model_jobs[0].payload.replace('Release notes.', 'Other notes.') }), 'model-payload'],
+  ];
+  for (const [name, gate, reason] of cases) {
+    const r = await runModel(pr, gate);
+    assert.equal(r.puts.length, 0, name);
+    assert.equal(skipped(r, 1), `diff/${reason}/no-approval`, name);
+  }
+  const prCases = [
+    ['human-applied triage:review', { events: [labeled('triage:review', TRIAGE_APP, 2, 200), unlabeled('triage:review', OWNER, 3, 300), labeled('triage:review', OWNER, 4, 400)] }, 'model-label-actor'],
+    ['no review label', { labels: [{ name: 'triage:low-risk' }] }, 'model-label'],
+    ['a human override on the head', { events: [labeled('triage:review', TRIAGE_APP, 2, 200), labeled('merge-watched', 'someone', 3, 300)] }, 'model-override'],
+    ['R11 render pending', { comments: [Object.assign({}, modelPr(1).comments[0], { body: `${modelPr(1).comments[0].body}\n- R11: render pending` })] }, 'model-r11-pending'],
+    ['no App comment on this head', { comments: [Object.assign({}, modelPr(1).comments[0], { body: rules.publishMarker(sha(2), 'r1.c1', 'review') })] }, 'model-no-comment'],
+    ['a comment by someone else', { comments: [Object.assign({}, modelPr(1).comments[0], { user: { login: 'someone' } })] }, 'model-no-comment'],
+    ['comment verdict not review', { comments: [Object.assign({}, modelPr(1).comments[0], { body: rules.publishMarker(sha(1), 'r1.c1', 'deep-review') })] }, 'model-comment-verdict'],
+  ];
+  for (const [name, extra, reason] of prCases) {
+    const p = modelPr(1, extra);
+    const r = await runModel(p, modelGate(pr));
+    assert.equal(r.puts.length, 0, name);
+    assert.equal(skipped(r, 1), `diff/${reason}/no-approval`, name);
+  }
+  // Status, author, draft, no-automerge: the merger's own checks come first.
+  for (const [extra, reason] of [
+    [{ statuses: [] }, 'no-status'],
+    [{ statuses: [{ context: 'pr-triage/automerge-eligible', state: 'failure', creator: { login: TRIAGE_APP }, created_at: at(3), id: 1 }] }, 'status-failure'],
+    [{ draft: true }, 'draft'],
+    [{ labels: [{ name: 'triage:review' }, { name: 'no-automerge' }] }, 'no-automerge'],
+  ]) assert.equal(skipped(await runModel(modelPr(1, extra), modelGate(pr)), 1), reason);
+  assert.equal(skipped(await runModel(modelPr(1, { user: { login: 'someone' } }), modelGate(pr)), 1), 'author/model-author/no-approval');
+});
+
+test('model path, shadow: one log line per candidate, would-merge or refuse <reason>, and nothing merged', async () => {
+  const pr = modelPr(1);
+  const r = await runModel(pr, null, 'shadow');
+  assert.equal(r.puts.length, 0);
+  assert.ok(r.logs.includes('merge: PR 1: model path -> would-merge'), r.logs.join('\n'));
+  assert.deepEqual(r.result.detail.model_shadow, { would_merge: 1, refused: 0 });
+  // Shadow skips only the status check: the publish never sets it in shadow.
+  const noStatus = await runModel(modelPr(1, { statuses: [] }), modelGate(pr), 'shadow');
+  assert.ok(noStatus.logs.includes('merge: PR 1: model path -> would-merge'));
+  const low = await runModel(pr, modelGate(pr, null, { confidence: 0.74 }), 'shadow');
+  assert.ok(low.logs.includes('merge: PR 1: model path -> refuse model-confidence'));
+  assert.deepEqual(low.result.detail.model_shadow, { would_merge: 0, refused: 1 });
+  // A head with no job reads nothing more from GitHub for the model path.
+  const none = await runModel(pr, OPEN_GATE, 'shadow');
+  assert.ok(none.logs.includes('merge: PR 1: model path -> refuse model-no-job'));
+  assert.ok(!none.calls.some((c) => /\/comments/.test(c.url)));
+  assert.match(m.summary(none.result.detail), /, model shadow would-merge 0 refused 1$/);
+  // In mode on and off, no shadow line.
+  for (const mm of ['on', 'off']) assert.ok(!(await runModel(pr, null, mm)).logs.some((l) => /model path -> (would-merge|refuse)/.test(l)), mm);
+});
+
 // -------------------------------------------------------- one per run
 
 test('one merge per run: the oldest eligible PR, and nothing after it', async () => {
@@ -714,6 +835,8 @@ test('roles: triage_merge reads watches and its merges, inserts merges, beats th
   assert.deepEqual(grantsTo(sql, 'triage_merge'), [
     'GRANT USAGE ON SCHEMA triage TO triage_merge;',
     'GRANT SELECT ON triage.watches TO triage_merge;',
+    // P4c: the model path reads the queue itself; nothing else on those tables.
+    'GRANT SELECT ON triage.model_jobs, triage.model_results TO triage_merge;',
     'GRANT SELECT, INSERT ON triage.merges TO triage_merge;',
     'GRANT USAGE ON SEQUENCE triage.merges_id_seq TO triage_merge;',
   ].concat(fns.map((f) => `GRANT EXECUTE ON FUNCTION triage.${f} TO triage_merge;`)));
@@ -740,7 +863,7 @@ test('schema: merges is additive, and merger_beat is a definer that upserts only
   assert.match(schema, /CREATE TABLE IF NOT EXISTS triage\.merges \(/);
   assert.match(schema, /CHECK \(path IN \('class', 'approval', 'test'\)\)/);
   // P9d widens it by name: drop and re-add, so it runs twice.
-  assert.match(schema, /ALTER TABLE triage\.merges DROP CONSTRAINT IF EXISTS merges_path_check;\nALTER TABLE triage\.merges ADD CONSTRAINT merges_path_check CHECK \(path IN \('class', 'approval', 'test', 'revert', 'package'\)\);/);
+  assert.match(schema, /ALTER TABLE triage\.merges DROP CONSTRAINT IF EXISTS merges_path_check;\nALTER TABLE triage\.merges ADD CONSTRAINT merges_path_check CHECK \(path IN \('class', 'approval', 'test', 'revert', 'package', 'model'\)\);/);
   const fn = schema.slice(schema.indexOf('CREATE OR REPLACE FUNCTION triage.merger_beat')).split(/\n\$\$;\n/)[0];
   assert.match(fn, /^CREATE OR REPLACE FUNCTION triage\.merger_beat\(ok boolean, detail jsonb\) RETURNS void\nLANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, triage\n/);
   assert.deepEqual(fn.match(/\b(INSERT INTO|UPDATE|DELETE FROM|TRUNCATE) [\w.]+/g), ['INSERT INTO triage.heartbeat']);
@@ -759,7 +882,11 @@ test('CronJob: every 5 minutes, Forbid, no SA token, non-root, read-only, limits
   assert.match(job, /runAsNonRoot: true/);
   assert.match(job, /successfulJobsHistoryLimit: 1\n\s+failedJobsHistoryLimit: 3/);
   const images = Array.from(job.matchAll(/image: (\S+)/g)).map((x) => x[1]);
-  assert.deepEqual(images, ['postgres:17.12-alpine', 'node:26.14.0-alpine3.24', 'postgres:17.12-alpine']);
+  // Exact pins, in the shape Renovate bumps; the version itself is Renovate's.
+  assert.equal(images.length, 3);
+  assert.match(images[0], /^postgres:\d+\.\d+-alpine$/);
+  assert.match(images[1], /^node:\d+\.\d+\.\d+-alpine\d+\.\d+$/);
+  assert.equal(images[2], images[0]);
   assert.equal((job.match(/readOnlyRootFilesystem: true/g) || []).length, 3);
   assert.equal((job.match(/limits:\n\s+memory: /g) || []).length, 3);
   assert.match(read('kustomization.yaml'), /- triage-merge\.yaml\n/);

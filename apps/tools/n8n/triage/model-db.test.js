@@ -127,7 +127,7 @@ test('submit: a valid result finishes the job; the lease is checked again under 
   sync({ enqueue: [job(1, 'a'), job(2, 'b')] });
   const c = claim(2);
   const [j1, j2] = c.jobs;
-  const submit = (id, token, valid, why) => one(`SELECT triage.model_submit(${id}, ${q(token)}, 'm', 'd', 'low', 0.9, '[{"code":"x","evidence":"y","kept":true}]'::jsonb, 's', ${valid}, ${why ? q(why) : 'NULL'})`, 'triage');
+  const submit = (id, token, valid, why) => one(`SELECT triage.model_submit(${id}, ${q(token)}, 'm', 'd', 'low', 0.9, '[{"code":"x","evidence":"y","kept":true}]'::jsonb, 's', ${valid}, ${why ? q(why) : 'NULL'}, NULL)`, 'triage');
   assert.deepEqual(submit(j1.id, c.lease_token, true, null), { accepted: true, reason: null });
   assert.deepEqual(psql(`SELECT status || ':' || coalesce(lease_token, '-') FROM triage.model_jobs WHERE id = ${j1.id}`), ['done:-']);
   // The same lease again: the job is done, so it is stored as bad-lease.
@@ -177,4 +177,107 @@ test('prune_runs removes model results and jobs over 30 days old', { skip }, () 
   assert.equal(out.model_results, 1);
   assert.equal(out.model_jobs, 1);
   assert.deepEqual(psql('SELECT pr FROM triage.model_jobs'), ['2']);
+});
+
+// ------------------------------------------------- P4c: resolve, the current payload, merges, merge_stats
+
+const startRunExpr = (alias) => {
+  const sql = require('../workflows/triage-poll.json').nodes.find((n) => n.name === 'Start run').parameters.query;
+  const end = sql.indexOf(`) AS ${alias}`);
+  // The expression starts at the "(SELECT" that opens the line the alias closes.
+  let depth = 0;
+  for (let i = end; i >= 0; i--) {
+    if (sql[i] === ')') depth++;
+    if (sql[i] === '(') { depth--; if (depth === 0) return sql.slice(i, end + 1); }
+  }
+  throw new Error(`no ${alias}`);
+};
+
+test('submit: resolve is stored as given (an array of up to 3), else NULL', { skip }, () => {
+  psql('TRUNCATE triage.model_results, triage.model_jobs RESTART IDENTITY');
+  sync({ enqueue: [job(1, 'a'), job(2, 'b'), job(3, 'c')] });
+  const c = claim(3);
+  const submit = (id, resolve) => one(`SELECT triage.model_submit(${id}, ${q(c.lease_token)}, 'm', 'd', 'low', 0.9, '[]'::jsonb, 's', true, NULL, ${resolve === null ? 'NULL' : `${q(JSON.stringify(resolve))}::jsonb`})`, 'triage');
+  submit(c.jobs[0].id, ['Check the token.', 'Then the app.']);
+  submit(c.jobs[1].id, null);
+  submit(c.jobs[2].id, ['a', 'b', 'c', 'd']);
+  assert.deepEqual(psql('SELECT coalesce(resolve::text, \'-\') FROM triage.model_results ORDER BY id'), ['["Check the token.", "Then the app."]', '-', '-']);
+  // Exactly one model_submit, with the eleventh argument, and the same grants.
+  assert.deepEqual(psql("SELECT pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'triage' AND p.proname = 'model_submit'"),
+    ['p_job_id bigint, p_lease_token text, p_model text, p_model_digest text, p_verdict text, p_confidence double precision, p_reasons jsonb, p_summary text, p_valid boolean, p_reject_reason text, p_resolve jsonb']);
+});
+
+test('Start run model_heads: a merge result on payload A and a pending job on payload B give B, with no result', { skip }, () => {
+  psql('TRUNCATE triage.model_results, triage.model_jobs RESTART IDENTITY');
+  sync({ enqueue: [job(1, 'a')] });
+  const c = claim(1);
+  one(`SELECT triage.model_submit(${c.jobs[0].id}, ${q(c.lease_token)}, 'm', 'd', 'low', 0.95, '[]'::jsonb, 's', true, NULL, NULL)`, 'triage');
+  const heads = () => one(`SELECT ${startRunExpr('model_heads')}`, 'triage');
+  let h = heads()[`o/r#1@${SHA('a')}`];
+  assert.deepEqual([h.job.status, h.result.verdict, h.result.payload_sha], ['done', 'low', PSHA('a')]);
+  // The same head, a new payload (an edited PR body): the latest job is B.
+  sync({ seen: [{ repo: 'o/r', pr: 1, head_sha: SHA('a'), known: true, payload_sha: PSHA('9') }], listed: [{ repo: 'o/r', open: [1] }],
+    enqueue: [job(1, 'a', { payload_sha: PSHA('9'), payload: 'B' })] });
+  h = heads()[`o/r#1@${SHA('a')}`];
+  assert.deepEqual([h.job.payload_sha, h.job.status, h.result], [PSHA('9'), 'pending', null]);
+  // A rejected row (bad-schema) is not a result; evidence-not-found is.
+  const c2 = claim(1);
+  one(`SELECT triage.model_submit(${c2.jobs[0].id}, ${q(c2.lease_token)}, 'm', 'd', 'low', 0.95, '[]'::jsonb, 's', false, 'bad-schema', NULL)`, 'triage');
+  assert.equal(heads()[`o/r#1@${SHA('a')}`].result, null);
+  one(`SELECT triage.model_submit(${c2.jobs[0].id}, ${q(c2.lease_token)}, 'm', 'd', 'low', 0.95, '[]'::jsonb, 's', false, 'evidence-not-found', NULL)`, 'triage');
+  h = heads()[`o/r#1@${SHA('a')}`];
+  assert.deepEqual([h.job.status, h.result.valid, h.result.payload_sha], ['done', false, PSHA('9')]);
+});
+
+test('merges: the CHECK takes model; a model row then fails the older CHECK (fix forward, never revert)', { skip }, () => {
+  psql('TRUNCATE triage.merges RESTART IDENTITY');
+  for (const p of ['class', 'approval', 'test', 'revert', 'package', 'model']) psql(`INSERT INTO triage.merges (repo, pr, head_sha, merge_sha, path, merged_by) VALUES ('o/r', 1, 'h', ${q(`m-${p}`)}, ${q(p)}, 'x')`);
+  assert.throws(() => psql("INSERT INTO triage.merges (repo, pr, head_sha, merge_sha, path, merged_by) VALUES ('o/r', 1, 'h', 'm-x', 'other', 'x')"), /merges_path_check/);
+  // The constraint before this change, re-added over a table with a model row.
+  assert.throws(() => psql(`BEGIN; ALTER TABLE triage.merges DROP CONSTRAINT merges_path_check;
+    ALTER TABLE triage.merges ADD CONSTRAINT merges_path_check CHECK (path IN ('class', 'approval', 'test', 'revert', 'package')); COMMIT;`), /merges_path_check/);
+  psql('ROLLBACK');
+  assert.equal(psql("SELECT count(*) FROM triage.merges WHERE path = 'model'")[0], '1');
+  // triage_merge: SELECT on the model tables and nothing else there.
+  const can = (what) => psql(`SELECT ${what}`)[0] === 't';
+  for (const t of ['model_jobs', 'model_results']) {
+    assert.ok(can(`has_table_privilege('triage_merge', 'triage.${t}', 'SELECT')`), t);
+    for (const p of ['INSERT', 'UPDATE', 'DELETE']) assert.ok(!can(`has_table_privilege('triage_merge', 'triage.${t}', '${p}')`), `${t} ${p}`);
+  }
+  assert.ok(!can("has_function_privilege('triage_merge', 'triage.model_submit(bigint, text, text, text, text, double precision, jsonb, text, boolean, text, jsonb)', 'EXECUTE')"));
+  psql('TRUNCATE triage.merges RESTART IDENTITY');
+});
+
+test('merge_stats: 7- and 30-day merges per path, human merges, the share without a person, reverts and failed watches', { skip }, () => {
+  psql('TRUNCATE triage.merges, triage.watches, triage.reverts RESTART IDENTITY');
+  const merge = (n, p, days) => psql(`INSERT INTO triage.merges (repo, pr, head_sha, merge_sha, path, merged_by, merged_at) VALUES ('o/r', ${n}, 'h', 'm${n}', ${q(p)}, 'dtw-pr-merger[bot]', now() - interval '${days} days')`);
+  const watch = (n, by, status, days) => psql(`INSERT INTO triage.watches (repo, pr, merge_sha, merged_at, merged_by, status) VALUES ('o/r', ${n}, 'm${n}', now() - interval '${days} days', ${q(by)}, ${q(status)})`);
+  merge(1, 'class', 1); watch(1, 'dtw-pr-merger[bot]', 'ok', 1);
+  merge(2, 'model', 2); watch(2, 'dtw-pr-merger[bot]', 'failed', 2);
+  merge(3, 'approval', 3); watch(3, 'dtw-pr-merger[bot]', 'ok', 3);
+  merge(4, 'package', 20); watch(4, 'dtw-pr-merger[bot]', 'timeout', 20);
+  merge(5, 'class', 40);
+  watch(6, 'owner', 'ok', 1); watch(7, 'owner', 'failed', 10); watch(8, 'someone', 'ok', 5);
+  psql("INSERT INTO triage.reverts (repo, pr, merge_sha, revert_pr, created_at, merged_at) VALUES ('o/r', 2, 'm2', 9, now() - interval '1 day', now() - interval '1 day')");
+  const s = one('SELECT triage.merge_stats()', 'triage');
+  assert.deepEqual(s['7d'].paths, { class: 1, package: 0, model: 1, approval: 1, revert: 0, test: 0 });
+  assert.deepEqual(s['7d'].human, { total: 2, by_merged_by: { owner: 1, someone: 1 } });
+  assert.deepEqual([s['7d'].merges, s['7d'].without_human, s['7d'].share_without_human], [5, 2, 0.4]);
+  assert.deepEqual(s['7d'].reverts, { opened: 1, merged: 1 });
+  assert.deepEqual(s['7d'].watches.model, { failed: 1, timeout: 0 });
+  assert.deepEqual(s['30d'].paths, { class: 1, package: 1, model: 1, approval: 1, revert: 0, test: 0 });
+  assert.deepEqual(s['30d'].human, { total: 3, by_merged_by: { owner: 2, someone: 1 } });
+  assert.deepEqual([s['30d'].merges, s['30d'].without_human, s['30d'].share_without_human], [7, 3, 0.429]);
+  assert.deepEqual([s['30d'].watches.package, s['30d'].watches.human], [{ failed: 0, timeout: 1 }, { failed: 1, timeout: 0 }]);
+  // Report only: no write right comes with it, and only triage may call it.
+  assert.equal(psql("SELECT provolatile FROM pg_proc WHERE oid = 'triage.merge_stats()'::regprocedure")[0], 's');
+  assert.equal(psql("SELECT prosecdef FROM pg_proc WHERE oid = 'triage.merge_stats_window(integer)'::regprocedure")[0], 'f');
+  for (const r of ['triage_merge', 'triage_render']) assert.equal(psql(`SELECT has_function_privilege('${r}', 'triage.merge_stats()', 'EXECUTE')`)[0], 'f', r);
+  // The heartbeat row, at most once a day.
+  const sql = require('../workflows/triage-heartbeat.json').nodes.find((n) => n.name === 'Merge stats').parameters.query;
+  psql("DELETE FROM triage.heartbeat WHERE name = 'merge-stats'");
+  assert.deepEqual(psql(sql, 'triage'), ['merge-stats']);
+  assert.deepEqual(psql(sql, 'triage'), [], 'a second run the same day writes nothing');
+  assert.equal(one("SELECT detail FROM triage.heartbeat WHERE name = 'merge-stats'")['7d'].merges, 5);
+  psql('TRUNCATE triage.merges, triage.watches, triage.reverts RESTART IDENTITY');
 });
