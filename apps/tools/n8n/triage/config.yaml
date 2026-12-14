@@ -275,7 +275,7 @@ drill_paths: [apps/tools/drill/]
 # line, the triage:model-reviewed label, the deep-review raise on escalate, the
 # model path's automerge-eligible status, and merges on the model path.
 # Quoted like write_mode.
-model_mode: "shadow"
+model_mode: "on"
 # The model path merges only a low verdict at or above this confidence.
 model_merge_min_confidence: 0.75
 # The only models whose results count: name and its digest.
