@@ -34,7 +34,8 @@ const at = (min) => new Date(NOW - (600 - min) * 60000).toISOString();
 
 // ------------------------------------------------------------- fixtures
 
-// A Renovate image bump under apps/, eligible on the class path.
+// A Renovate image bump under apps/, eligible on the class path: the triage
+// App published it low-risk on this head (its label event).
 function renovatePr(n, extra) {
   return Object.assign({
     number: n, draft: false, created_at: at(n), labels: [{ name: 'triage:low-risk' }],
@@ -42,7 +43,7 @@ function renovatePr(n, extra) {
     mergeable: true, changed_files: 1,
     files: [{ filename: 'apps/media/thing/deployment.yaml', status: 'modified', patch: '@@ -20,1 +20,1 @@\n-        image: thing/thing:1.2.3\n+        image: thing/thing:1.2.4' }],
     statuses: [{ context: 'pr-triage/automerge-eligible', state: 'success', creator: { login: TRIAGE_APP }, created_at: at(n + 1), id: n * 10 }],
-    events: [],
+    events: [labeled('triage:low-risk', TRIAGE_APP, n + 1, n * 100)],
   }, extra || {});
 }
 
@@ -671,6 +672,74 @@ test('model path, shadow: one log line per candidate, would-merge or refuse <rea
   assert.match(m.summary(none.result.detail), /, model shadow would-merge 0 refused 1$/);
   // In mode on and off, no shadow line.
   for (const mm of ['on', 'off']) assert.ok(!(await runModel(pr, null, mm)).logs.some((l) => /model path -> (would-merge|refuse)/.test(l)), mm);
+});
+
+// ----------------------------------- the class path needs the App's low-risk
+
+// The model PR's fixture with an image-only patch: the class path's shape fits,
+// but the App published it at review, so only the model path may merge it.
+function imageModelPr(n, extra) {
+  const patch = '@@ -20,1 +20,1 @@\n-        image: thing/thing:1.2.3\n+        image: thing/thing:1.2.4';
+  return modelPr(n, Object.assign({
+    files: [{ filename: 'apps/media/thing/deployment.yaml', status: 'modified', patch }],
+    diff: `diff --git a/apps/media/thing/deployment.yaml b/apps/media/thing/deployment.yaml\n--- a/apps/media/thing/deployment.yaml\n+++ b/apps/media/thing/deployment.yaml\n${patch}\n`,
+  }, extra || {}));
+}
+
+test('class path: an image-only PR the App published at review, with a valid model row, merges as model, not class', async () => {
+  const pr = imageModelPr(1);
+  const r = await runModel(pr);
+  assert.equal(merged(r), 1);
+  assert.equal(r.result.merge.path, 'model');
+  // The model path's own reads ran: the PR's comments and its diff.
+  assert.ok(r.calls.some((c) => /\/issues\/1\/comments/.test(c.url)));
+});
+
+test('class path: the same image-only review PR with a forged model row merges on no path', async () => {
+  const pr = imageModelPr(1);
+  const forged = modelGate(pr, null, { reasons: [{ code: 'patch-only', evidence: 'A sentence that appears nowhere in the payload at all.', kept: true }], valid: true });
+  const r = await runModel(pr, forged);
+  assert.equal(r.puts.length, 0);
+  assert.equal(skipped(r, 1), 'class-verdict/model-evidence/no-approval');
+});
+
+test('class path: an image-only shape and an App success status are not enough without the App\'s low-risk', async () => {
+  // At review with no model row: the class refusal leads the reason.
+  const noRow = await runModel(imageModelPr(1), OPEN_GATE);
+  assert.equal(noRow.puts.length, 0);
+  assert.equal(skipped(noRow, 1), 'class-verdict/model-no-job/no-approval');
+  // triage:low-risk applied by a person, not the App: not class.
+  const byHand = renovatePr(1, { events: [labeled('triage:low-risk', OWNER, 2, 200)] });
+  const h = await runWith('on', [byHand]);
+  assert.equal(h.puts.length, 0);
+  assert.equal(skipped(h, 1), 'class-label-actor/model-no-job/no-approval');
+  // The App labelled it, then the label was removed and put back by hand.
+  const relabelled = renovatePr(1, { events: [labeled('triage:low-risk', TRIAGE_APP, 2, 200), unlabeled('triage:low-risk', 'someone', 3, 300), labeled('triage:low-risk', 'someone', 4, 400)] });
+  assert.equal(skipped(await runWith('on', [relabelled]), 1), 'class-label-actor/model-no-job/no-approval');
+  // An App-set low-risk with a human override on the head: not class.
+  const overridden = renovatePr(1, { labels: [{ name: 'triage:low-risk' }, { name: 'merge-watched' }],
+    events: [labeled('triage:low-risk', TRIAGE_APP, 2, 200), labeled('merge-watched', 'someone', 3, 300)] });
+  assert.equal(skipped(await runWith('on', [overridden]), 1), 'class-override/model-no-job/approval-actor');
+  // An override before the latest force push belongs to an earlier commit.
+  const earlier = renovatePr(1, { events: [labeled('triage:review', 'someone', 2, 200), { id: 250, event: 'head_ref_force_pushed', actor: { login: 'renovate[bot]' }, created_at: at(3) },
+    labeled('triage:low-risk', TRIAGE_APP, 4, 400)] });
+  assert.equal((await runWith('on', [earlier])).result.merge.path, 'class');
+  // The label event alone, without the label on the PR now: not class.
+  assert.equal(skipped(await runWith('on', [renovatePr(1, { labels: [] })]), 1), 'class-verdict/model-no-job/no-approval');
+});
+
+test('class path: an owner-approved image-only PR merges as approval, not class', async () => {
+  // At review, with the owner's merge label.
+  const review = renovatePr(1, { labels: [{ name: 'triage:review' }, { name: 'merge' }],
+    events: [labeled('triage:review', TRIAGE_APP, 2, 200), labeled('merge', OWNER, 3, 300)] });
+  const r = await runWith('on', [review]);
+  assert.equal(merged(r), 1);
+  assert.equal(r.result.merge.path, 'approval');
+  // App-set low-risk plus the owner's merge label: the owner's label is a human
+  // label on the head, so the class path stands aside and approval merges it.
+  const lowRisk = renovatePr(1, { labels: [{ name: 'triage:low-risk' }, { name: 'merge' }],
+    events: [labeled('triage:low-risk', TRIAGE_APP, 2, 200), labeled('merge', OWNER, 3, 300)] });
+  assert.equal((await runWith('on', [lowRisk])).result.merge.path, 'approval');
 });
 
 // -------------------------------------------------------- one per run
