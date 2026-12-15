@@ -5,6 +5,10 @@ chart pins below are lifted, and `rancher-turtles` is healthy. This doc is now
 the record of how it went and the procedure for future k3s minors, which
 arrive as Renovate PRs (see "Future k3s upgrades").
 
+**Update 2026-12-15:** the cluster is on v1.35.11+k3s1 (#343), the first
+minor taken through "Future k3s upgrades". See "1.34 → 1.35" under Per-step
+notes.
+
 The cluster had been on k3s v1.30.2+k3s2 since it was built. Three charts
 outran it, and each was held back by a pin that existed only because of the
 old Kubernetes version:
@@ -65,6 +69,7 @@ containers keep running depends on the containerd version the step brings:
 | 1.32 (`v1.32.13+k3s1`) | 2.1.5 → 2.1.5 | 4 (turtles crash loop, 3 Longhorn CSI helpers) |
 | 1.33 (`v1.33.13+k3s2`) | 2.1.5 → 2.2.5 | 1 (turtles crash loop) |
 | 1.34 (`v1.34.12+k3s1`) | 2.2.5 → 2.2.7 | 3 (turtles crash loop, Longhorn CSI snapshotter, NFD worker) |
+| 1.35 (`v1.35.11+k3s1`) | 2.2.10 → 2.2.10 | not counted; no pod left outside Running/Succeeded |
 
 Versions are from each release's component table.
 
@@ -104,7 +109,7 @@ Renovate tracks the Plans' `# renovate:` comments (#208), one PR per minor,
 and holds each one on the Dependency Dashboard. To take the next minor:
 
 1. Check the release's support against the deployed charts and Rancher's
-   matrix (Rancher 2.15 supports up to 1.36). Read the k3s release notes for
+   matrix (Rancher 2.16, since #306, supports 1.35 to 1.37). Read the k3s release notes for
    the containerd version and any "action required" items.
 2. Tick **only the next minor** on the Dependency Dashboard. Renovate opens a
    PR that changes both Plans' `version:`.
@@ -456,6 +461,34 @@ did: all six nodes came up on containerd 2.1.
 - Outcome: 08:33–08:41. 3 container restarts, all 12 volumes healthy
   throughout, no manual recovery.
 
+### 1.34 → 1.35 (done 2026-12-15, #343)
+
+- **The kubelet won't start on a cgroup v1 node** (`failCgroupV1` defaults
+  to true from 1.35). Checked before merging: `stat -fc %T /sys/fs/cgroup/`
+  returned `cgroup2fs` on all six nodes.
+- No API removals that affect this repo. The deprecated-API metric showed
+  only `componentstatuses` v1 and `endpoints` v1, both with no
+  `removed_release`.
+- Chart support checked first: Flux 2.9 (1.34–1.36), Longhorn 1.13 (1.34+),
+  Rancher 2.15 (1.34–1.36), cert-manager 1.21 (up to 1.36). Traefik v2
+  (chart 23.x) still reads `Endpoints`, which 1.35 still serves.
+- containerd 2.2.10 and etcd 3.6.14, both unchanged from v1.34.13+k3s1.
+- The release notes warn about the Traefik chart v40. That's k3s's bundled
+  Traefik, which these servers disable.
+- Pre-steps: a named `pre-v1.35` etcd snapshot on one control-plane node,
+  kept local. The off-host copy and the per-node binary copies were skipped
+  by choice: `v1.34.13+k3s1` can be downloaded again if a restore is ever
+  needed. The Longhorn daily backups had completed the same morning. The
+  Longhorn 1.13.1 patch (#342) was deferred until after the step.
+- Outcome: merged 02:29:25 UTC. Jobs ran from 02:30:40, control plane then
+  workers, and the last node finished at about 02:38 (about 8 minutes). One
+  `Unknown` pod per Job, as expected. Afterwards no pod was outside
+  Running/Succeeded, every Kustomization and HelmRelease was Ready with no
+  new Helm revisions, and every attached volume was healthy. No manual
+  recovery.
+- This unblocked Rancher 2.16 (#306, which drops 1.34), merged straight
+  after, and Flux 2.10 (#277).
+
 ## After 1.34: pins, turtles and Longhorn
 
 ### Pins lifted
@@ -640,14 +673,15 @@ written down before this plan. Here's where each one landed:
 | The worker with passthrough hardware is hard-pinned to its host | Nothing is drained, so its pods stayed on it through every step. |
 | Transient `unexpected EOF` on Flux applies | "During and after every step": one `flux reconcile ks flux-system --with-source`. |
 | Optional `--tls-san` for a tailnet address | Not part of this work. The Plans swap the binary and keep the server flags. Adding it is a change in the provisioning repo with its own restart. |
-| Provisioning may pin the k3s version for new nodes | The `infrastructure` repo has no pin. k3s itself is installed by the separate k3s-ansible repo, which **hasn't been checked**. A node built from it now must not come up below 1.34. |
+| Provisioning may pin the k3s version for new nodes | The `infrastructure` repo has no pin. k3s itself is installed by the separate k3s-ansible repo, which pinned `v1.30.2+k3s2`. Raised to `v1.35.11+k3s1` after the 1.35 step. Keep it equal to the Plans' version. |
 
 ## Open follow-ups
 
-- **Flux 2.10 after k3s 1.35.** Flux 2.10 needs Kubernetes 1.35, so
-  `renovate.json` holds Flux below it. After the 1.35 step, lift that cap,
-  run `flux migrate`, and move
-  `infrastructure/configs/notify-slack.yaml` to the notification `v1` API.
+- **Flux 2.10, now unblocked.** Flux 2.10 needs Kubernetes 1.35.2 or newer,
+  and the cluster has been on 1.35 since #343. Lift the cap in
+  `renovate.json` (and its mirror in the triage `config.yaml`), run
+  `flux migrate`, and move `infrastructure/configs/notify-slack.yaml` to the
+  notification `v1` API. Tracked in #277.
 - **Rancher Turtles:** clear the duplicate provider ConfigMaps behind
   `multiple ConfigMaps match selector`.
 - **Renovate coverage for the other infrastructure charts** (Traefik,
@@ -656,8 +690,9 @@ written down before this plan. Here's where each one landed:
 - **Provisioning repo: the multipath blacklist.** Every k3s node needs the
   `/etc/multipath.conf` blacklist from "Recovering a stuck volume". Today it's
   set by hand on each node, so a rebuilt or new node comes up without it.
-- **Provisioning repo (k3s-ansible):** check whether it pins a k3s version
-  for new nodes, and consider moving the masters' custom taint from
+- **Provisioning repo (k3s-ansible):** the k3s version pin is now
+  `v1.35.11+k3s1`. Raise it with each future step so a new node joins at the
+  cluster's minor. Still to consider: moving the masters' custom taint from
   `node-role.kubernetes.io/master` to `node-role.kubernetes.io/control-plane`.
 - **etcd snapshots are local only.** An S3 target for them would keep cluster
   state off the nodes it protects.
