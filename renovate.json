@@ -133,6 +133,13 @@
       "dependencyDashboardApproval": true
     },
     {
+      "description": "A UISP major migrates its bundled Postgres data directory and can't be rolled back, so it waits on the Dependency Dashboard.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["nico640/docker-unms"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
       "description": "Portainer agent must match the CE 2.x server.",
       "matchDatasources": ["docker"],
       "matchPackageNames": ["portainer/agent"],

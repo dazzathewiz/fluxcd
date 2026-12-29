@@ -43,6 +43,9 @@ gated:
   - package: n8nio/n8n
     datasource: docker
     update_types: [major]
+  - package: nico640/docker-unms
+    datasource: docker
+    update_types: [major]
 
 # R5: mirrors renovate.json allowedVersions caps, one-minor rules and groups.
 caps:
