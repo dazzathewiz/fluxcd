@@ -19,6 +19,10 @@ spec:
   targetNamespace: cert-manager
   install:
     createNamespace: true
+  upgrade:
+    strategy:
+      name: RetryOnFailure
+      retryInterval: 2m
   chart:
     spec:
       chart: cert-manager
