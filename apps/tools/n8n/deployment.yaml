@@ -126,6 +126,7 @@ spec:
           n8n publish:workflow --id=TriageClusterV01
           n8n publish:workflow --id=TriagePublishV01
           n8n publish:workflow --id=TriageAlertV01
+          n8n publish:workflow --id=TriageDashboard01
           n8n publish:workflow --id=TriagePoll000001
           n8n publish:workflow --id=TriageBeat000001
           n8n publish:workflow --id=TriageWatch00001
@@ -222,8 +223,12 @@ spec:
           medium: Memory
           sizeLimit: 16Mi
       - name: workflows
-        configMap:
-          name: n8n-workflows
+        projected:
+          sources:
+          - configMap:
+              name: n8n-workflows
+          - configMap:
+              name: n8n-workflows-2
       - name: credentials
         configMap:
           name: n8n-credentials

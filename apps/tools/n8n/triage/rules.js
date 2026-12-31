@@ -164,6 +164,7 @@ const CONFIG_KEYS = [
   'merge_mode', 'merger_app_slug', 'drill_branch_prefix', 'drill_paths',
   'model_mode', 'model_merge_min_confidence', 'model_allowed', 'model_max_attempts', 'model_lease_min', 'model_claim_max',
   'model_diff_max', 'model_body_max', 'nonrenovate_verdict',
+  'dashboard_mode', 'dashboard_issue_title', 'dashboard_min_age_days', 'dashboard_first_patch_grace_days', 'dashboard_caps', 'dashboard_links',
 ];
 const UPDATE_TYPES = ['digest', 'pin', 'patch', 'minor', 'major'];
 // clusters/ and gotk-components always go to deep-review, and apps/ needs no override.
@@ -292,7 +293,7 @@ function loadConfig(text) {
     r11_mode: r11Mode,
     drift_ignore: loadDriftIgnore(cfg.drift_ignore),
     nonrenovate_verdict: loadNonRenovateVerdict(cfg),
-  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg), loadModel(cfg));
+  }, loadLabels(cfg), loadWatchConfig(cfg), loadAutomerge(cfg, helmIndex), loadMerger(cfg), loadModel(cfg), loadDashboard(cfg));
 }
 
 // The verdict a PR by anyone outside renovate_logins gets (when R9 doesn't
@@ -817,10 +818,14 @@ function pathClass(filename) {
   return 'other';
 }
 
+// pending, open and closed list branches by heading (R3). items are the held
+// updates (approve, unschedule and recreate checkboxes) with their versions,
+// and detected is the Detected Dependencies list, for the Dashboard watch.
 function parseDashboard(body) {
-  const out = { pending: [], open: [], closed: [] };
+  const lines = String(body || '').split(/\r?\n/);
+  const out = { pending: [], open: [], closed: [], items: [], detected: parseDetected(lines) };
   let section = null;
-  for (const line of String(body || '').split(/\r?\n/)) {
+  for (const line of lines) {
     const h = line.match(/^##\s+(.*)$/);
     if (h) {
       const title = h[1].toLowerCase();
@@ -831,6 +836,8 @@ function parseDashboard(body) {
     }
     const m = line.match(/<!--\s*(?:approve|rebase|recreate|unlimit)-branch=([^\s>]+)\s*-->/);
     if (m && section) out[section].push(m[1]);
+    const held = line.match(/<!--\s*(approve-branch|unschedule-branch|recreate-branch)=([^\s>]+)\s*-->\s*(.*)$/);
+    if (held) out.items.push(dashboardItem(held[1], held[2], held[3], out.detected));
   }
   return out;
 }
@@ -2057,14 +2064,14 @@ async function fetchHelmReleaseFiles(http, facts, changes, caches) {
 
 // ------------------------------------- rules drift: renovate.json vs config.yaml
 // config.yaml mirrors renovate.json by hand: gated <- dependencyDashboardApproval,
-// caps <- allowedVersions, one_minor_per_pr <- separateMultipleMinor, groups <-
+// caps and dashboard_caps <- allowedVersions, one_minor_per_pr <- separateMultipleMinor, groups <-
 // groupName. deriveRenovateRules maps renovate.json to that shape;
 // compareRules says where the two disagree. Advisory: no verdict reads it.
 
 const DRIFT_RULE_KEYS = ['description', 'matchPackageNames', 'matchDatasources', 'matchUpdateTypes', 'matchManagers',
   'dependencyDashboardApproval', 'allowedVersions', 'separateMultipleMinor', 'groupName'];
 const DRIFT_TOP_KEYS = ['$schema', 'packageRules'];
-const DRIFT_SECTIONS = ['gated', 'caps', 'one_minor_per_pr', 'groups'];
+const DRIFT_SECTIONS = ['gated', 'caps', 'dashboard_caps', 'one_minor_per_pr', 'groups'];
 const DRIFT_KINDS = ['missing-in-config', 'missing-in-renovate', 'unmappable'];
 // The two files a PR must touch for its comment to get a drift line.
 const DRIFT_FILES = ['renovate.json', 'apps/tools/n8n/triage/config.yaml'];
@@ -2073,7 +2080,7 @@ const GROUP_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const CAP_RE = /^<\s*v?(\d+(?:\.\d+){0,3})$/;
 const BLOB_SHA = /^[0-9a-f]{40}$/;
 // What an item may look like in a comment or an alert; anything else is "other item".
-const DRIFT_ITEM_TEXT = /^(?:gated|caps|one_minor_per_pr|groups|packageRules|top-level) [A-Za-z0-9._/*@:+<>{},-]{1,120}$/;
+const DRIFT_ITEM_TEXT = /^(?:gated|caps|dashboard_caps|one_minor_per_pr|groups|packageRules|top-level) [A-Za-z0-9._/*@:+<>{},-]{1,120}$/;
 const DRIFT_NOT_RUN = {
   'fetch-failed': 'renovate.json or config.yaml could not be read at this commit',
   'renovate-invalid': 'renovate.json does not parse at this commit',
@@ -2208,6 +2215,7 @@ function compareRules(derived, config) {
   const sides = {
     gated: [keep(derived.gated).map(gatedKey), config.gated.map(gatedKey)],
     caps: [keep(derived.caps).map(capKey), config.caps.map(capKey)],
+    dashboard_caps: [keep(derived.caps).map(capKey), asList(config.dashboard_caps).map(capKey)],
     one_minor_per_pr: [keep(derived.one_minor_per_pr).map((e) => e.package), config.one_minor_per_pr.slice()],
     groups: [merged(keep(derived.groups)), merged(config.groups)],
   };
@@ -4103,6 +4111,644 @@ function modelLine(model, compiled) {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------- Dependency Dashboard watch
+
+// TriageDashboard01: which of the updates Renovate is holding could go ahead.
+// Four checks per item, each with its evidence, then one state. Nothing here
+// writes: the workflow stores the rows in triage.dashboard_items.
+
+// off: no run. shadow: database only. on is rejected until there is something to publish.
+const DASHBOARD_MODES = ['off', 'shadow', 'on'];
+const DASHBOARD_STATES = ['ready', 'wait', 'needs-reading', 'blocked', 'info', 'gone'];
+const DASHBOARD_RESULTS = ['pass', 'wait', 'needs-reading', 'blocked', 'not-run'];
+const DASHBOARD_ITEM_MARKERS = { 'approve-branch': 'pending', 'unschedule-branch': 'scheduled', 'recreate-branch': 'closed' };
+const DASHBOARD_INFO_SECTIONS = ['scheduled', 'closed'];
+const DASHBOARD_REASONS = { scheduled: 'waiting for its Renovate schedule', closed: 'its PR was closed' };
+// Package -> GitHub repository (releases, advisories) and endoflife.date
+// product. A package not listed is read as owner/name if it looks like one.
+// The Read URLs node carries the same map; dashboard.test.js compares them.
+const DASHBOARD_SOURCES = {
+  'k3s-io/k3s': { github: 'k3s-io/k3s', eol: 'kubernetes' },
+  'fluxcd/flux2': { github: 'fluxcd/flux2', eol: 'flux' },
+  postgres: { github: null, eol: 'postgresql' },
+  'n8nio/n8n': { github: 'n8n-io/n8n', eol: null },
+  caddy: { github: 'caddyserver/caddy', eol: null },
+  node: { github: 'nodejs/node', eol: 'nodejs' },
+  'eclipse-mosquitto': { github: 'eclipse-mosquitto/mosquitto', eol: null },
+  'grafana/grafana': { github: 'grafana/grafana', eol: 'grafana' },
+  'inventree/inventree': { github: 'inventree/InvenTree', eol: null },
+  'alpine/helm': { github: 'helm/helm', eol: null },
+  'external-secrets': { github: 'external-secrets/external-secrets', eol: null },
+  longhorn: { github: 'longhorn/longhorn', eol: 'longhorn' },
+  'cert-manager': { github: 'cert-manager/cert-manager', eol: 'cert-manager' },
+  rancher: { github: 'rancher/rancher', eol: 'rancher' },
+  traefik: { github: 'traefik/traefik-helm-chart', eol: null },
+  'tailscale-operator': { github: 'tailscale/tailscale', eol: null },
+  portainer: { github: 'portainer/k8s', eol: null },
+  reflector: { github: 'emberstack/kubernetes-reflector', eol: null },
+  'node-feature-discovery': { github: 'kubernetes-sigs/node-feature-discovery', eol: null },
+  influxdb: { github: 'influxdata/helm-charts', eol: null },
+  influxdb2: { github: 'influxdata/helm-charts', eol: null },
+  connect: { github: '1Password/connect-helm-charts', eol: null },
+};
+// Their changes can touch any manifest, so every file read is searched.
+const DASHBOARD_WIDE = ['k3s-io/k3s', 'fluxcd/flux2'];
+const EOL_API = 'https://endoflife.date/api/v1/products/';
+const DAY_MS = 86400000;
+
+function dashboardSource(pkg) {
+  const key = String(pkg || '');
+  if (Object.prototype.hasOwnProperty.call(DASHBOARD_SOURCES, key)) return DASHBOARD_SOURCES[key];
+  return { github: /^[\w.-]+\/[\w.-]+$/.test(key) ? key : null, eol: null };
+}
+
+function loadDashboard(cfg) {
+  const mode = cfg.dashboard_mode === undefined ? 'off' : cfg.dashboard_mode;
+  if (!DASHBOARD_MODES.includes(mode)) throw new Error(`config: dashboard_mode must be one of ${DASHBOARD_MODES.join(', ')}`);
+  if (mode === 'on') throw new Error('config: dashboard_mode on is not available yet; use off or shadow');
+  const title = cfg.dashboard_issue_title === undefined ? 'Dependency Dashboard' : cfg.dashboard_issue_title;
+  if (typeof title !== 'string' || title.trim() !== title || title === '' || title.length > 100) throw new Error('config: dashboard_issue_title must be an issue title');
+  const days = (key, v) => {
+    if (!Number.isInteger(v) || v < 0 || v > 365) throw new Error(`config: ${key} must be a whole number of days, 0 to 365`);
+    return v;
+  };
+  const ages = cfg.dashboard_min_age_days === undefined ? { patch: 3, minor: 14, major: 14 } : cfg.dashboard_min_age_days;
+  checkKeys('dashboard_min_age_days', ages, ['patch', 'minor', 'major']);
+  const minAge = {};
+  for (const t of ['patch', 'minor', 'major']) minAge[t] = days(`dashboard_min_age_days.${t}`, ages[t]);
+  const grace = days('dashboard_first_patch_grace_days', cfg.dashboard_first_patch_grace_days === undefined ? 30 : cfg.dashboard_first_patch_grace_days);
+  const seen = new Set();
+  const caps = asList(cfg.dashboard_caps).map((c, i) => {
+    const where = `dashboard_caps[${i}]`;
+    checkKeys(where, c, ['package', 'below', 'clear']);
+    checkPackage(where, c.package);
+    if (!/^\d+(?:\.\d+){0,3}$/.test(String(c.below))) throw new Error(`config: ${where} below must be a version`);
+    if (seen.has(c.package)) throw new Error(`config: ${where} repeats ${c.package}`);
+    seen.add(c.package);
+    if (c.clear === 'manual') return { package: c.package, below: String(c.below), clear: 'manual' };
+    if (!c.clear || typeof c.clear !== 'object') throw new Error(`config: ${where} clear must be manual or cluster_minor_gte`);
+    checkKeys(`${where}.clear`, c.clear, ['cluster_minor_gte']);
+    if (!/^\d+\.\d+$/.test(String(c.clear.cluster_minor_gte))) throw new Error(`config: ${where} cluster_minor_gte must be a Kubernetes minor such as "1.35"`);
+    return { package: c.package, below: String(c.below), clear: { cluster_minor_gte: String(c.clear.cluster_minor_gte) } };
+  });
+  const links = asList(cfg.dashboard_links).map((l, i) => {
+    const where = `dashboard_links[${i}]`;
+    checkKeys(where, l, ['package', 'versions', 'target', 'issues']);
+    checkPackage(where, l.package);
+    if (l.versions !== undefined && l.target !== undefined) throw new Error(`config: ${where} takes versions or target, not both`);
+    if (l.versions !== undefined && satisfies('1.0.0', l.versions) === null) throw new Error(`config: ${where} versions must be a version range`);
+    if (l.target !== undefined && (typeof l.target !== 'string' || l.target === '')) throw new Error(`config: ${where} target must be a version`);
+    const issues = asList(l.issues);
+    if (issues.length === 0 || !issues.every((n) => Number.isInteger(n) && n > 0)) throw new Error(`config: ${where} issues must list issue numbers`);
+    return { package: l.package, versions: l.versions === undefined ? null : l.versions, target: l.target === undefined ? null : l.target, issues };
+  });
+  return {
+    dashboard_mode: mode, dashboard_issue_title: title, dashboard_min_age_days: minAge,
+    dashboard_first_patch_grace_days: grace, dashboard_caps: caps, dashboard_links: links,
+  };
+}
+
+// A version's numbers without prefix, image suffix or build ("17.12-alpine",
+// "v1.35.11+k3s1", "3.0.0"), or null.
+function versionCore(raw) {
+  const v = parseVersion(raw);
+  if (!v) return null;
+  return { nums: v.nums, given: v.given, pre: '', text: v.nums.slice(0, Math.max(v.given, v.nums[3] ? 4 : 1)).join('.') };
+}
+
+function minorOf(v) {
+  return `${v.nums[0]}.${v.nums[1]}`;
+}
+
+// The Dashboard's Detected Dependencies: every `name current` line, with the
+// updates Renovate lists for it, its manager and its file.
+function parseDetected(lines) {
+  const out = [];
+  let on = false;
+  let manager = null;
+  let file = null;
+  for (const line of lines) {
+    if (/^##\s/.test(line)) { on = /^##\s+Detected Dependencies/i.test(line); continue; }
+    if (!on) continue;
+    const s = line.match(/<summary>(.+?) \(\d+\)<\/summary>/);
+    if (s) {
+      if (/[/.]/.test(s[1])) file = s[1];
+      else { manager = s[1]; file = null; }
+      continue;
+    }
+    const m = line.match(/^\s*-\s+`([^`\s]+)\s+([^`]+)`(?:\s*→\s*\[Updates:\s*(.*)\])?\s*$/);
+    if (!m) continue;
+    out.push({ package: m[1], current: m[2].trim(), updates: Array.from((m[3] || '').matchAll(/`([^`]+)`/g)).map((x) => x[1]), manager, file });
+  }
+  return out;
+}
+
+// One held update from a marker line's text. Renovate's titles give a short
+// target ("v3"); the Updates list has the full version.
+function dashboardItem(marker, branch, text, detected) {
+  const link = text.match(/^\[(.*)\]\(\.\.\/pull\/(\d+)\)\s*$/);
+  const title = (link ? link[1] : text).trim();
+  const m = title.match(/\bupdate (?:(dependency|helm release) )?(\S+?)(?: (docker tag|docker digest))? to (\S+)$/i);
+  const item = {
+    key: branch, section: DASHBOARD_ITEM_MARKERS[marker], package: m ? m[2] : null, current: null, target: m ? m[4] : null,
+    update_type: 'unknown', kind: null, pr: link ? parseInt(link[2], 10) : null, files: [],
+  };
+  if (!m) return item;
+  const same = detected.filter((d) => d.package.toLowerCase() === item.package.toLowerCase());
+  const want = parseVersion(item.target);
+  const fits = (u) => {
+    if (u === item.target) return true;
+    const v = parseVersion(u);
+    return Boolean(v && want && v.build === (want.build || v.build) && v.nums.slice(0, want.given).join('.') === want.nums.slice(0, want.given).join('.'));
+  };
+  const hit = same.find((d) => d.updates.includes(item.target)) || same.find((d) => d.updates.some(fits));
+  const from = hit || same[0];
+  if (hit && !hit.updates.includes(item.target)) item.target = hit.updates.find(fits);
+  if (from) {
+    item.current = from.current;
+    item.files = Array.from(new Set((hit ? same.filter((d) => d.updates.includes(item.target)) : same).map((d) => d.file).filter(Boolean)));
+  }
+  item.kind = /^[a-z0-9.-]+\/v\d+(?:(?:alpha|beta)\d+)?$/.test(item.target) ? 'api'
+    : /helm release/i.test(m[1] || '') ? 'chart'
+      : m[3] ? 'image' : 'release';
+  const a = versionCore(item.current);
+  const b = versionCore(item.target);
+  if (item.kind === 'api') item.update_type = 'api';
+  else if (a && b) item.update_type = classifyUpdate(a.text, b.text);
+  return item;
+}
+
+const evidence = (source, etagOrSha, value) => ({ source: source || null, etag_or_sha: etagOrSha || null, value: typeof value === 'string' ? value.slice(0, 400) : value });
+
+// Missing evidence means not-run, never a result: every check returns through here.
+function dashboardResult(result, list, reason) {
+  const ev = (list || []).filter(Boolean);
+  const ok = DASHBOARD_RESULTS.includes(result) && ev.length > 0 && ev.every((e) => e.source && e.etag_or_sha);
+  const out = { result: ok ? result : 'not-run', evidence: ev };
+  if (reason) out.reason = reason;
+  return out;
+}
+
+// GitHub releases (and endoflife.date's latest versions) as {version, core,
+// published, body, source, etag_or_sha}. Drafts, prereleases and tags that
+// aren't this package's versions are left out; two tags for one version merge.
+function normaliseReleases(list, pkg, source, etag) {
+  const seg = String(pkg || '').split('/').pop().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tagRe = new RegExp(`^(?:helm-chart-|${seg}[-@])?(v?\\d+\\.\\d+.*)$`, 'i');
+  const by = {};
+  for (const r of asList(list)) {
+    if (!r || r.draft || r.prerelease) continue;
+    const m = String(r.tag_name || '').match(tagRe);
+    const v = m ? parseVersion(m[1]) : null;
+    if (!v || v.pre) continue;
+    const core = versionCore(m[1]);
+    const key = core.nums.join('.') + (v.build ? `+${v.build}` : '');
+    const e = { version: m[1], core, published: r.published_at || null, body: String(r.body || ''), source: r.html_url || source, etag_or_sha: etag };
+    if (!by[key]) by[key] = e;
+    else {
+      const first = [by[key].published, e.published].filter(Boolean).sort()[0] || null;
+      by[key] = Object.assign({}, e.body.length > by[key].body.length ? e : by[key], { published: first });
+    }
+  }
+  return Object.values(by).sort((a, b) => compareVersions(b.core, a.core));
+}
+
+function eolReleases(eol) {
+  if (!eol || !Array.isArray(eol.releases)) return [];
+  return eol.releases.map((r) => r && r.latest).filter((l) => l && versionCore(l.name))
+    .map((l) => ({ version: l.name, core: versionCore(l.name), published: l.date || null, body: null, source: eol.url, etag_or_sha: eol.etag }));
+}
+
+function findRelease(releases, version) {
+  const core = versionCore(version);
+  if (!core) return null;
+  const same = releases.filter((r) => compareVersions(r.core, core) === 0);
+  const v = parseVersion(version);
+  return same.find((r) => parseVersion(r.version).build === v.build) || same[0] || null;
+}
+
+// Is version a .0 minor or major? Two-part versions (postgres 19.0) patch in
+// their second number.
+function firstPatch(version, updateType) {
+  const v = versionCore(version);
+  if (!v || (updateType !== 'minor' && updateType !== 'major')) return null;
+  const at = v.given === 2 ? 1 : 2;
+  if (v.given < 2 || v.nums[at] !== 0 || (at === 1 && updateType !== 'major')) return null;
+  return { nums: v.nums, at };
+}
+
+function checkAge(item, releases, now, config) {
+  const list = asList(releases);
+  const r = findRelease(list, item.target);
+  const min = config.dashboard_min_age_days[item.update_type];
+  if (!r || !r.published || min === undefined) {
+    return dashboardResult('not-run', list.length ? [evidence(list[0].source, list[0].etag_or_sha, `no dated release found for ${item.target}`)] : [], 'release date not found');
+  }
+  const days = Math.floor((Date.parse(now) - Date.parse(r.published)) / DAY_MS);
+  if (!Number.isFinite(days)) return dashboardResult('not-run', [], 'release date not readable');
+  const ev = [evidence(r.source, r.etag_or_sha, `${r.version} released ${r.published.slice(0, 10)}, ${days} days ago; ${item.update_type} needs ${min}`)];
+  if (days < min) return dashboardResult('wait', ev, `released ${days} of ${min} days ago`);
+  const first = firstPatch(item.target, item.update_type);
+  if (first) {
+    const next = list.find((x) => x.core.nums.slice(0, first.at).join('.') === first.nums.slice(0, first.at).join('.') && x.core.nums[first.at] >= 1);
+    const grace = config.dashboard_first_patch_grace_days;
+    if (next) ev.push(evidence(next.source, next.etag_or_sha, `first patch out: ${next.version}`));
+    else if (days < grace) {
+      return dashboardResult('wait', ev, `a .0 release with no patch yet; ${days} of ${grace} days`);
+    } else ev.push(evidence(r.source, r.etag_or_sha, `no patch release yet, past the ${grace}-day wait`));
+  }
+  return dashboardResult('pass', ev);
+}
+
+// Does an advisory's ranges cover this version? GitHub lists one "< fixed"
+// range per maintained line, so the range for the version's own line decides.
+function advisoryCovers(ranges, version) {
+  const core = versionCore(version);
+  if (!core) return { hit: false, unread: 0 };
+  let unread = 0;
+  let hit = false;
+  const uppers = [];
+  for (const raw of ranges) {
+    const range = String(raw || '').trim();
+    const only = range.match(/^<=?\s*v?(\d+(?:\.\d+)*)[^\s,]*$/);
+    const ok = range === '' ? null : satisfies(core.text, range);
+    if (ok === null) { unread++; continue; }
+    if (only) uppers.push({ ok, bound: versionCore(only[1]) });
+    else if (ok) hit = true;
+  }
+  const line = (n) => uppers.filter((u) => u.bound.nums.slice(0, n).join('.') === core.nums.slice(0, n).join('.'));
+  const own = line(2).length ? line(2) : line(1).length ? line(1) : uppers;
+  return { hit: hit || own.some((u) => u.ok), unread };
+}
+
+// Support of the target's release line, and security advisories. An advisory on the
+// current version sets priority; it never changes the result.
+function checkSupport(item, eol, advisories) {
+  const ev = [];
+  let result = 'not-run';
+  let reason = null;
+  const target = versionCore(item.target);
+  if (eol && Array.isArray(eol.releases) && target) {
+    const cycle = eol.releases.find((r) => r.name === minorOf(target)) || eol.releases.find((r) => r.name === String(target.nums[0]));
+    if (cycle) {
+      ev.push(evidence(eol.url, eol.etag, `${cycle.name} ${cycle.isEol ? 'is end of life' : 'is supported'}${cycle.eolFrom ? ` (end of life ${cycle.eolFrom})` : ''}`));
+      result = cycle.isEol ? 'needs-reading' : 'pass';
+      if (cycle.isEol) reason = `${cycle.name} is end of life`;
+    } else {
+      ev.push(evidence(eol.url, eol.etag, `${minorOf(target)} is not listed`));
+      reason = 'target not in the EOL source';
+    }
+  } else reason = 'no EOL source';
+  let priority = false;
+  if (advisories && Array.isArray(advisories.list)) {
+    const seg = String(item.package || '').toLowerCase().split('/').pop();
+    const repo = String(advisories.repo || '').toLowerCase();
+    const ours = (name) => {
+      const n = String(name || '').toLowerCase();
+      return n === seg || n === repo || n === String(item.package || '').toLowerCase() || n.endsWith(`/${repo}`);
+    };
+    const current = [];
+    const still = [];
+    let unread = 0;
+    for (const a of advisories.list) {
+      const ranges = asList(a.vulnerabilities).filter((v) => v && v.package && ours(v.package.name)).map((v) => v.vulnerable_version_range);
+      if (!ranges.length) continue;
+      const c = advisoryCovers(ranges, item.current);
+      unread += c.unread;
+      if (c.hit) current.push(`${a.ghsa_id} (${a.severity || 'unknown'})`);
+      if (advisoryCovers(ranges, item.target).hit) still.push(a.ghsa_id);
+    }
+    priority = current.length > 0;
+    const parts = [current.length ? `${current.length} on the current version: ${current.slice(0, 5).join(', ')}` : 'none on the current version'];
+    if (still.length) parts.push(`${still.length} on the target: ${still.slice(0, 5).join(', ')}`);
+    if (unread) parts.push(`${unread} range(s) not readable`);
+    ev.push(evidence(advisories.url, advisories.etag, `advisories: ${parts.join('; ')}`));
+    if (still.length) {
+      result = 'needs-reading';
+      reason = 'an advisory covers the target version';
+    }
+  }
+  return Object.assign(dashboardResult(result, ev, reason), { priority });
+}
+
+const BREAKING_RE = /\bbreaking\b|\baction required\b|\burgent upgrade\b|\bmigration (?:guide|steps?|required)\b|\bno longer supported\b|^\s*[-*]?\s*[a-z]+(?:\([^)]*\))?!:/i;
+
+// The lines of a release's notes that carry a marker. A heading ("Breaking
+// changes:") brings the bullets under it.
+function breakingLines(body) {
+  const lines = body.split(/\r?\n/);
+  const out = [];
+  lines.forEach((l, i) => {
+    if (!BREAKING_RE.test(l)) return;
+    out.push(l);
+    if (!/^\s*#|:[\s*_]*$/.test(l)) return;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() === '') continue;
+      if (!/^\s*[-*+]\s|^\s{2,}\S/.test(lines[j])) break;
+      out.push(lines[j]);
+    }
+  });
+  return Array.from(new Set(out));
+}
+
+// notes: {current, target, releases, reaches_current}. Markers in any release
+// after current up to the target mean a person reads them. Backticked names in
+// those lines that also appear in the repo's files go into the evidence.
+function checkBreaking(notes, repoFiles) {
+  const list = asList(notes && notes.releases).filter((r) => r && typeof r.body === 'string');
+  const words = (b) => b.replace(/https?:\/\/\S+/g, ' ').replace(/full changelog/gi, ' ').replace(/[^A-Za-z0-9]+/g, '');
+  const withText = list.filter((r) => words(r.body) !== '');
+  if (!withText.length) return dashboardResult('not-run', [], 'no release notes found');
+  const marked = [];
+  const names = new Set();
+  for (const r of withText) {
+    const lines = breakingLines(r.body);
+    if (!lines.length) continue;
+    marked.push(evidence(r.source, r.etag_or_sha, `${r.version}: ${lines.slice(0, 3).map((l) => l.trim().slice(0, 110)).join(' | ')}`));
+    for (const l of lines) for (const m of l.matchAll(/`([A-Za-z][\w./-]{3,80})`/g)) names.add(m[1]);
+  }
+  if (marked.length) {
+    const used = [];
+    for (const f of asList(repoFiles)) {
+      if (!f || typeof f.text !== 'string') continue;
+      const hits = Array.from(names).filter((n) => {
+        const parts = n.split('.');
+        const last = parts.pop();
+        // Alert.spec.summary: only a file with that kind.
+        if (parts.length && /^[A-Z]/.test(parts[0]) && !new RegExp(`^\\s*kind:\\s*${parts[0].replace(/\W/g, '\\$&')}\\s*$`, 'm').test(f.text)) return false;
+        return last.length >= 4 && new RegExp(`(?<![\\w-])${last.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?![\\w-])`).test(f.text);
+      });
+      if (hits.length) used.push(evidence(f.path, f.sha, `uses ${hits.slice(0, 5).join(', ')}`));
+    }
+    return dashboardResult('needs-reading', marked.slice(0, 8).concat(used.slice(0, 5)), `breaking-change markers in ${marked.length} release(s)`);
+  }
+  const target = findRelease(withText, notes.target);
+  if (!target || !notes.reaches_current) {
+    return dashboardResult('not-run', withText.slice(0, 1).map((r) => evidence(r.source, r.etag_or_sha, `read ${withText.length} release(s)`)), 'release notes incomplete');
+  }
+  return dashboardResult('pass', [evidence(target.source, target.etag_or_sha, `no breaking-change marker in ${withText.length} release(s)`)]);
+}
+
+// clusterVersion: {url, gitVersion, etag_or_sha}. helmIndex: {"chart@version":
+// {url, etag, found, kubeVersion}}. item.one_minor: the package moves one
+// minor at a time. item.charts: the pinned charts, for a k3s item.
+function checkPrereqs(item, clusterVersion, helmIndex) {
+  const cluster = clusterVersion && clusterVersion.gitVersion ? clusterVersion : null;
+  const clusterEv = cluster ? evidence(cluster.url, cluster.etag_or_sha, `cluster is ${cluster.gitVersion}`) : null;
+  const isK3s = item.package === 'k3s-io/k3s';
+  const target = versionCore(item.target);
+  const ev = [];
+  if (isK3s && !cluster) return dashboardResult('not-run', [], 'cluster version not read');
+  const from = versionCore(isK3s ? cluster.gitVersion : item.current);
+  if (isK3s || item.one_minor) {
+    if (!target || !from || target.given < 2) return dashboardResult('not-run', [clusterEv], 'versions not readable');
+    const source = isK3s ? clusterEv : evidence(item.source, item.source_sha, `current is ${item.current}`);
+    ev.push(source);
+    if (target.nums[0] === from.nums[0] && target.nums[1] - from.nums[1] > 1) {
+      return dashboardResult('blocked', ev, `needs ${from.nums[0]}.${from.nums[1] + 1}`);
+    }
+    if (target.nums[0] !== from.nums[0]) return dashboardResult('needs-reading', ev, 'a major step of a package that moves one minor at a time');
+  }
+  const kube = (key, against) => {
+    const fact = (helmIndex || {})[key];
+    if (!fact || fact.error || !fact.found) return { key, result: 'not_run', reason: (fact && fact.error) || 'not in the chart index', fact };
+    return Object.assign({ key, fact }, evaluateKubeVersion(fact, against));
+  };
+  let charts = [];
+  if (isK3s) charts = asList(item.charts).map((c) => kube(`${c.package}@${c.version}`, { gitVersion: item.target }));
+  else if (item.kind === 'chart') charts = [kube(`${item.package}@${item.target}`, cluster)];
+  for (const c of charts) {
+    if (c.fact && c.fact.url) ev.push(evidence(c.fact.url, c.fact.etag, `${c.key}: ${c.fact.kubeVersion ? `kubeVersion ${c.fact.kubeVersion}` : c.reason || 'no kubeVersion'}${c.result === 'fail' ? ', not met' : ''}`));
+  }
+  if (item.kind === 'chart' && !isK3s && clusterEv) ev.push(clusterEv);
+  const failed = charts.filter((c) => c.result === 'fail');
+  if (failed.length) return dashboardResult('blocked', ev.filter((e) => e.source && e.etag_or_sha), `kubeVersion not met: ${failed.map((c) => c.key).join(', ')}`);
+  const unread = charts.filter((c) => c.result !== 'pass');
+  if (unread.length) return dashboardResult('not-run', ev, `chart not checked: ${unread.map((c) => c.key).join(', ')}`);
+  if (isK3s && !charts.length) return dashboardResult('not-run', ev, 'pinned charts not read');
+  if (item.kind === 'image' && !ev.length) ev.push(evidence(item.source, item.source_sha, 'container image: no chart or cluster version requirement'));
+  return dashboardResult('pass', ev, ev.length ? null : 'no prerequisite source');
+}
+
+// One version cap: has its condition been met, and what is the newest version
+// above it? liveState: {cluster: {url, gitVersion, etag_or_sha}, one_minor, current}.
+function evaluateCap(cap, liveState, releases) {
+  const live = liveState || {};
+  const list = asList(releases);
+  const below = versionCore(cap.below);
+  const above = list.filter((r) => compareVersions(r.core, below) >= 0);
+  const newest = above[0] || null;
+  // One minor at a time: the next step is the newest patch of the next minor.
+  const from = versionCore(live.current);
+  const step = live.one_minor && from
+    ? above.find((r) => r.core.nums[0] === from.nums[0] && r.core.nums[1] === from.nums[1] + 1) || null : null;
+  const out = {
+    status: 'held', newest: newest ? newest.version : null, target: (step || newest || {}).version || null, reason: null,
+    releases_read: list.length > 0,
+    evidence: newest ? [evidence(newest.source, newest.etag_or_sha, `newest above the cap: ${newest.version}`)] : list.slice(0, 1).map((r) => evidence(r.source, r.etag_or_sha, `nothing at or above ${cap.below}`)),
+  };
+  if (cap.clear === 'manual') return Object.assign(out, { reason: 'a person clears this cap' });
+  const need = cap.clear && cap.clear.cluster_minor_gte;
+  const have = live.cluster && versionCore(live.cluster.gitVersion);
+  if (!need) return Object.assign(out, { reason: 'no dashboard_caps entry for this cap' });
+  if (!have) return Object.assign(out, { status: 'not-run', reason: 'cluster version not read' });
+  const met = compareVersions({ nums: [have.nums[0], have.nums[1], 0, 0], pre: '' }, versionCore(need)) >= 0;
+  out.evidence.push(evidence(live.cluster.url, live.cluster.etag_or_sha, `cluster is ${live.cluster.gitVersion}; the cap needs ${need}`));
+  return Object.assign(out, { status: met ? 'cleared' : 'held', reason: met ? `cluster is at ${minorOf(have)}` : `needs cluster ${need}` });
+}
+
+// blocked > needs-reading > wait > ready. A check that did not run needs a
+// person, except support: most packages have no EOL source.
+function readiness(checks) {
+  const c = checks || {};
+  const results = ['age', 'support', 'breaking', 'prereqs'].map((k) => {
+    const r = c[k] && DASHBOARD_RESULTS.includes(c[k].result) ? c[k].result : 'not-run';
+    if (r !== 'not-run') return r;
+    return k === 'support' ? 'pass' : 'needs-reading';
+  });
+  if (c.cap && c.cap.result !== 'pass') results.push(c.cap.result === 'blocked' ? 'blocked' : 'needs-reading');
+  for (const s of ['blocked', 'needs-reading', 'wait']) if (results.includes(s)) return s;
+  return 'ready';
+}
+
+// Two synthetic inputs with known answers. Either wrong means the checks can't
+// be trusted, and the run is broken.
+function dashboardControls(config, now) {
+  const src = 'negative-control';
+  const old = new Date(Date.parse(now) - 400 * DAY_MS).toISOString();
+  const rel = (version, body) => ({ version, core: versionCore(version), published: old, body, source: src, etag_or_sha: src });
+  const releases = [rel('1.0.2', 'BREAKING CHANGE: the old field is gone'), rel('1.0.1', 'Fixes')];
+  const item = { package: 'control', kind: 'image', current: '1.0.1', target: '1.0.2', update_type: 'patch', source: src, source_sha: src };
+  const checks = {
+    age: checkAge(item, releases, now, config), support: checkSupport(item, null, null),
+    breaking: checkBreaking({ current: item.current, target: item.target, releases: releases.slice(0, 1), reaches_current: true }, []),
+    prereqs: checkPrereqs(item, null, {}),
+  };
+  const others = checks.age.result === 'pass' && checks.prereqs.result === 'pass';
+  const cap = evaluateCap({ package: 'control', below: '1.0.2', clear: { cluster_minor_gte: '1.2' } },
+    { cluster: { url: src, gitVersion: 'v1.2.3', etag_or_sha: src }, current: '1.0.1' }, releases);
+  return {
+    breaking: others && readiness(checks) === 'needs-reading',
+    cap: cap.status === 'cleared' && cap.newest === '1.0.2',
+  };
+}
+
+function dashboardLinks(config, pkg, target) {
+  const core = versionCore(target);
+  const out = new Set();
+  for (const l of config.dashboard_links) {
+    if (l.package !== String(pkg || '').toLowerCase()) continue;
+    if (l.target !== null && l.target !== target) continue;
+    if (l.versions !== null && !(core && satisfies(core.text, l.versions))) continue;
+    l.issues.forEach((n) => out.add(n));
+  }
+  return Array.from(out).sort((a, b) => a - b);
+}
+
+// The caps to judge: renovate.json's, each with its dashboard_caps condition.
+function dashboardCaps(renovateText, config) {
+  return deriveRenovateRules(renovateText).caps.map((c) => {
+    const own = config.dashboard_caps.find((d) => capKey(d) === capKey(c));
+    return { package: c.package, below: c.below, clear: own ? own.clear : null };
+  });
+}
+
+const pinnedCharts = (detected, config) => {
+  const by = {};
+  for (const d of detected) {
+    if (d.manager === 'flux' && Object.prototype.hasOwnProperty.call(config.helm_index, d.package)) by[`${d.package}@${d.current}`] = { package: d.package, version: d.current };
+  }
+  return Object.values(by);
+};
+
+// The facts the checks need that carry no credential: Helm indexes, one at a
+// time and only the wanted entries kept, and endoflife.date.
+async function fetchDashboardFacts(http, dash, caps, config) {
+  const want = {};
+  const charts = pinnedCharts(dash.detected, config).concat(dash.items.filter((i) => i.kind === 'chart').map((i) => ({ package: i.package, version: i.target })));
+  const helm = {};
+  for (const c of charts) {
+    const base = config.helm_index[c.package];
+    if (!base) { helm[`${c.package}@${c.version}`] = { error: 'chart has no helm_index entry in config' }; continue; }
+    const url = `${String(base).replace(/\/+$/, '')}/index.yaml`;
+    (want[url] = want[url] || []).push(c);
+  }
+  for (const url of Object.keys(want)) {
+    const idx = await fetchChartIndex(http, url);
+    for (const c of want[url]) {
+      const entry = idx.error ? null : findChartEntry(idx.text, c.package, c.version);
+      helm[`${c.package}@${c.version}`] = entry ? { url, etag: idx.etag, found: entry.found, kubeVersion: entry.kubeVersion } : { url, error: idx.error || 'not a Helm index' };
+    }
+  }
+  const eol = {};
+  const slugs = new Set(dash.items.concat(caps).map((i) => dashboardSource(i.package).eol).filter(Boolean));
+  for (const slug of slugs) {
+    const url = EOL_API + slug;
+    try {
+      const r = await http({ method: 'GET', url, headers: { Accept: 'application/json' } });
+      const j = r.statusCode === 200 ? bodyJson(r.body) : null;
+      if (j && j.result && Array.isArray(j.result.releases)) eol[slug] = { url, etag: header(r.headers, 'etag') || `sha256:${sha256Hex(bodyText(r.body))}`, releases: j.result.releases };
+    } catch (e) { /* no evidence: the check reports not-run */ }
+  }
+  return { helm, eol };
+}
+
+// Every row for triage.dashboard_items, the counts, and the digest's hash.
+// input: {config, now, dashboard: {url, etag, body}, renovate: {text}, reads:
+// [{kind: releases|advisories|file, repo|path, url, statusCode, etag, json}],
+// cluster, helm, eol, previous_digest}. Throws when the Dashboard or
+// renovate.json can't be read: rows are then left alone.
+function planDashboard(input) {
+  const { config, now } = input;
+  const dash = parseDashboard(input.dashboard.body);
+  if (!dash.detected.length) throw new Error('dashboard: no Detected Dependencies in the issue body');
+  const caps = dashboardCaps(input.renovate.text, config);
+  const source = { source: input.dashboard.url, source_sha: input.dashboard.etag };
+  const good = (kind, repo) => asList(input.reads).find((r) => r.kind === kind && r.repo === repo && r.statusCode === 200 && Array.isArray(r.json));
+  const files = asList(input.reads).filter((r) => r.kind === 'file' && r.statusCode === 200 && r.json && typeof r.json.content === 'string')
+    .map((r) => ({ path: r.path, sha: r.json.sha, text: decodeBase64Utf8(r.json.content) }));
+  const releasesOf = (pkg) => {
+    const s = dashboardSource(pkg);
+    const r = s.github ? good('releases', s.github) : null;
+    const own = r ? normaliseReleases(r.json, pkg, r.url, r.etag) : [];
+    return { own, all: own.concat(eolReleases(s.eol ? (input.eol || {})[s.eol] : null)) };
+  };
+  const judge = (item) => {
+    const s = dashboardSource(item.package);
+    const rel = releasesOf(item.package);
+    const adv = s.github ? good('advisories', s.github) : null;
+    const a = versionCore(item.current);
+    const b = versionCore(item.target);
+    const between = a && b ? rel.own.filter((r) => compareVersions(r.core, a) > 0 && compareVersions(r.core, b) <= 0) : [];
+    const full = Object.assign({}, item, source, {
+      one_minor: config.one_minor_per_pr.includes(item.package),
+      charts: item.package === 'k3s-io/k3s' ? pinnedCharts(dash.detected, config) : [],
+    });
+    return {
+      age: checkAge(full, rel.all, now, config),
+      support: checkSupport(full, s.eol ? (input.eol || {})[s.eol] : null, adv ? { repo: s.github, url: adv.url, etag: adv.etag, list: adv.json } : null),
+      breaking: checkBreaking({ current: item.current, target: item.target, releases: between, reaches_current: Boolean(a && rel.own.some((r) => compareVersions(r.core, a) <= 0)) },
+        files.filter((f) => DASHBOARD_WIDE.includes(item.package) || item.files.includes(f.path))),
+      prereqs: checkPrereqs(full, input.cluster, input.helm),
+    };
+  };
+  const row = (item, checks, state, reason) => ({
+    key: item.key, section: item.section, package: item.package, current: item.current, target: item.target, update_type: item.update_type, state,
+    checks: Object.assign({}, checks, { priority: Boolean(checks.support && checks.support.priority), reason }),
+    links: dashboardLinks(config, item.package, item.target),
+  });
+  const reasonOf = (checks, state) => {
+    const rank = { blocked: ['blocked'], 'needs-reading': ['needs-reading', 'not-run'], wait: ['wait'] }[state] || [];
+    return Object.keys(checks).filter((k) => rank.includes(checks[k].result) && !(k === 'support' && checks[k].result === 'not-run'))
+      .map((k) => `${k}: ${checks[k].reason || checks[k].result}`).join('; ') || null;
+  };
+  const rows = dash.items.map((item) => {
+    const checks = judge(item);
+    if (DASHBOARD_INFO_SECTIONS.includes(item.section)) return row(item, checks, 'info', DASHBOARD_REASONS[item.section]);
+    const state = readiness(checks);
+    return row(item, checks, state, reasonOf(checks, state));
+  });
+  for (const cap of caps) {
+    const own = dash.detected.find((d) => d.package === cap.package);
+    const current = own ? own.current : null;
+    const ev = evaluateCap(cap, { cluster: input.cluster, one_minor: config.one_minor_per_pr.includes(cap.package), current }, releasesOf(cap.package).all);
+    const a = versionCore(current);
+    const b = versionCore(ev.target);
+    const item = {
+      key: `cap:${cap.package}`, section: 'cap', package: cap.package, current, target: ev.target, files: own && own.file ? [own.file] : [],
+      update_type: a && b ? classifyUpdate(a.text, b.text) : 'unknown', kind: own && own.manager === 'flux' && config.helm_index[cap.package] ? 'chart' : 'release',
+    };
+    if (own && own.manager === 'kubernetes') item.kind = 'image';
+    const capCheck = Object.assign(dashboardResult({ cleared: 'pass', held: 'blocked' }[ev.status] || 'not-run', ev.evidence, ev.reason), { status: ev.status, below: cap.below, newest: ev.newest });
+    if (!ev.target) {
+      rows.push(row(item, { cap: capCheck }, ev.releases_read ? 'info' : 'needs-reading', ev.releases_read ? 'nothing released above the cap' : 'releases not read'));
+      continue;
+    }
+    // The chart index is read for listed targets only, so a held chart cap says so in its own check.
+    const checks = Object.assign({ cap: capCheck }, judge(item));
+    if (capCheck.result !== 'not-run') checks.prereqs = mergeCapPrereq(checks.prereqs, capCheck);
+    const state = readiness(checks);
+    rows.push(row(item, checks, state, reasonOf(checks, state)));
+  }
+  const keys = rows.map((r) => r.key);
+  if (new Set(keys).size !== keys.length) throw new Error('dashboard: an item is listed twice');
+  const counts = {};
+  for (const s of DASHBOARD_STATES) if (s !== 'gone') counts[s] = rows.filter((r) => r.state === s).length;
+  const digest = sha256Hex(JSON.stringify(rows.map((r) => [r.key, r.target, r.state, r.links, r.checks.priority]).sort((x, y) => (x[0] < y[0] ? -1 : 1))));
+  const controls = dashboardControls(config, now);
+  return { rows, counts, digest, would_publish: digest !== (input.previous_digest || null), controls, broken: !(controls.breaking && controls.cap) };
+}
+
+// A cap's condition is a prerequisite too, so the prereqs check shows it: the
+// cleared cap's evidence, or the held cap as its reason.
+function mergeCapPrereq(prereqs, cap) {
+  const evs = cap.evidence.concat(prereqs.evidence);
+  if (cap.result === 'blocked') return dashboardResult('blocked', cap.evidence, `cap <${cap.below} held: ${cap.reason}`);
+  if (prereqs.result === 'not-run' && prereqs.reason !== 'no prerequisite source') return dashboardResult('not-run', evs, prereqs.reason);
+  const out = dashboardResult(prereqs.result === 'not-run' ? 'pass' : prereqs.result, evs, prereqs.reason && prereqs.result !== 'not-run' ? prereqs.reason : `cap <${cap.below} cleared: ${cap.reason}`);
+  return out;
+}
+
 const RULES_EXPORTS = {
   RESULTS, VERDICTS, WRITE_MODES, CHECK_IDS, MERGE_MODES,
   parseConfigYaml, loadConfig, reposFromConfigLine, assertReposMatch, parseVersion, compareVersions, satisfies, classifyUpdate,
@@ -4128,6 +4774,8 @@ const RULES_EXPORTS = {
   MODEL_MODES, MODEL_VERDICTS, MODEL_OUTCOMES, MODEL_REJECTS, loadModel, buildModelPayload, stripRenovateTable, normMd,
   validateModelResult, modelOutcome, modelReads, planModelQueue,
   MODEL_LABEL, MODEL_EVIDENCE_MIN, MODEL_RESOLVE_MAX, MODEL_RESOLVE_ITEM_MAX, modelEvidence, modelResolve, modelForHead, modelLine, modelPayloadFor,
+  DASHBOARD_MODES, DASHBOARD_STATES, DASHBOARD_SOURCES, loadDashboard, versionCore, normaliseReleases, checkAge, checkSupport, checkBreaking,
+  checkPrereqs, evaluateCap, readiness, dashboardControls, dashboardCaps, fetchDashboardFacts, planDashboard,
 };
 
 if (typeof module !== 'undefined' && module.exports && typeof $input === 'undefined') {

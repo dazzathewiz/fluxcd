@@ -475,7 +475,9 @@ test('parseImageRef', () => {
 
 test('parseDashboard reads the three sections', () => {
   const d = rules.parseDashboard('## Pending Approval\n - [ ] <!-- approve-branch=renovate/a -->x\n## Open\n - [ ] <!-- rebase-branch=renovate/b -->y\n## PR Closed (Blocked)\n - [ ] <!-- recreate-branch=renovate/c -->z\n## Detected Dependencies\n');
-  assert.deepEqual(d, { pending: ['renovate/a'], open: ['renovate/b'], closed: ['renovate/c'] });
+  assert.deepEqual([d.pending, d.open, d.closed], [['renovate/a'], ['renovate/b'], ['renovate/c']]);
+  // The held updates (dashboard.test.js) leave out open PRs.
+  assert.deepEqual(d.items.map((i) => [i.key, i.section]), [['renovate/a', 'pending'], ['renovate/c', 'closed']]);
 });
 
 test('findChartEntry handles both index indentation styles and JSON', () => {
@@ -699,7 +701,22 @@ test('rules drift: an added gated rule is missing-in-config', () => {
 
 test('rules drift: a cap removed from renovate.json is missing-in-renovate', () => {
   const d = withRules((rs) => rs.splice(rs.findIndex((x) => x.allowedVersions === '<24.0.0'), 1));
-  assert.deepEqual(drift(d).items, [{ section: 'caps', kind: 'missing-in-renovate', key: 'traefik<24.0.0' }]);
+  assert.deepEqual(drift(d).items, [
+    { section: 'caps', kind: 'missing-in-renovate', key: 'traefik<24.0.0' },
+    { section: 'dashboard_caps', kind: 'missing-in-renovate', key: 'traefik<24.0.0' },
+  ]);
+});
+
+test('rules drift: every allowedVersions cap needs a dashboard_caps entry, and every entry a cap', () => {
+  const without = Object.assign({}, CONFIG, { dashboard_caps: CONFIG.dashboard_caps.filter((c) => c.package !== 'fluxcd/flux2') });
+  assert.deepEqual(drift(RENOVATE_TEXT, without).items, [{ section: 'dashboard_caps', kind: 'missing-in-config', key: 'fluxcd/flux2<2.10.0' }]);
+  const extra = Object.assign({}, CONFIG, { dashboard_caps: CONFIG.dashboard_caps.concat([{ package: 'caddy', below: '3.0.0', clear: 'manual' }]) });
+  assert.deepEqual(drift(RENOVATE_TEXT, extra).items, [{ section: 'dashboard_caps', kind: 'missing-in-renovate', key: 'caddy<3.0.0' }]);
+  // A cap whose limit moved is drift both ways.
+  const moved = withRules((rs) => { rs.find((x) => x.allowedVersions === '<24.0.0').allowedVersions = '<25.0.0'; });
+  assert.deepEqual(drift(moved).items.filter((i) => i.section === 'dashboard_caps').map((i) => [i.kind, i.key]),
+    [['missing-in-config', 'traefik<25.0.0'], ['missing-in-renovate', 'traefik<24.0.0']]);
+  assert.equal(rules.rulesDriftLine({ state: 'done', items: [{ section: 'dashboard_caps', kind: 'missing-in-config', key: 'traefik<25.0.0' }] }), 'Rules drift: 1 item(s) — `dashboard_caps traefik<25.0.0`');
 });
 
 test('rules drift: an allowedVersions the caps can\'t express is unmappable, never dropped', () => {
@@ -709,6 +726,7 @@ test('rules drift: an allowedVersions the caps can\'t express is unmappable, nev
     assert.equal(r.drift, true, v);
     assert.deepEqual(r.items.map((i) => [i.section, i.kind, i.key]), [
       ['caps', 'missing-in-renovate', 'traefik<24.0.0'],
+      ['dashboard_caps', 'missing-in-renovate', 'traefik<24.0.0'],
       ['packageRules', 'unmappable', 'allowedVersions@traefik'],
     ], v);
   }
@@ -815,7 +833,7 @@ test('rules drift: order does not matter, in either file', () => {
   });
   assert.deepEqual(drift(shuffled), drift(RENOVATE_TEXT));
   const config = rules.loadConfig(CONFIG_TEXT);
-  for (const k of ['gated', 'caps', 'one_minor_per_pr', 'groups', 'drift_ignore']) config[k] = config[k].slice().reverse();
+  for (const k of ['gated', 'caps', 'dashboard_caps', 'one_minor_per_pr', 'groups', 'drift_ignore']) config[k] = config[k].slice().reverse();
   config.gated = config.gated.map((g) => Object.assign({}, g, { update_types: g.update_types.slice().reverse() }));
   config.groups = config.groups.map((g) => Object.assign({}, g, { packages: g.packages.slice().reverse() }));
   assert.deepEqual(drift(RENOVATE_TEXT, config), { drift: false, items: [], unused_ignores: [] });

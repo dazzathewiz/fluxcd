@@ -295,3 +295,42 @@ model_claim_max: 3
 # Payload caps, in characters: the diff, and the PR body.
 model_diff_max: 15000
 model_body_max: 30000
+
+# The Renovate Dependency Dashboard watch. off: no run; shadow: results go to
+# triage.dashboard_items only. on is not available yet. Quoted like write_mode.
+dashboard_mode: "shadow"
+# The issue's title; its author must be in renovate_logins.
+dashboard_issue_title: "Dependency Dashboard"
+# Days since the target's release before an update can be ready.
+dashboard_min_age_days:
+  patch: 3
+  minor: 14
+  major: 14
+# A .0 minor or major waits for its first patch, or this many days.
+dashboard_first_patch_grace_days: 30
+
+# One entry per renovate.json allowedVersions cap: what clears it. manual: a
+# person; cluster_minor_gte: the cluster's Kubernetes minor.
+dashboard_caps:
+  - package: fluxcd/flux2
+    below: "2.10.0"
+    clear:
+      cluster_minor_gte: "1.35"
+  - package: traefik
+    below: "24.0.0"
+    clear: manual
+  - package: portainer/agent
+    below: "3.0.0"
+    clear: manual
+
+# Issues that track an update, by target version range or exact target.
+dashboard_links:
+  - package: fluxcd/flux2
+    versions: ">=2.10.0"
+    issues: [277]
+  - package: alert
+    target: notification.toolkit.fluxcd.io/v1
+    issues: [277]
+  - package: provider
+    target: notification.toolkit.fluxcd.io/v1
+    issues: [277]

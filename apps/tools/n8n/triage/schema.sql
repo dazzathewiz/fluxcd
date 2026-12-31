@@ -315,10 +315,30 @@ CREATE INDEX IF NOT EXISTS model_results_pending_idx ON triage.model_results (id
 ALTER TABLE triage.model_results ADD COLUMN IF NOT EXISTS resolve jsonb;
 CREATE INDEX IF NOT EXISTS model_results_received_idx ON triage.model_results (received);
 
+-- The Dependency Dashboard watch: one row per update Renovate is holding, plus
+-- one per version cap (key cap:<package>), written by TriageDashboard01. A row
+-- that leaves the Dashboard goes to state gone. checks holds each check's
+-- result and evidence.
+CREATE TABLE IF NOT EXISTS triage.dashboard_items (
+  key          text PRIMARY KEY,
+  section      text,
+  package      text,
+  current      text,
+  target       text,
+  update_type  text,
+  state        text CHECK (state IN ('ready', 'wait', 'needs-reading', 'blocked', 'info', 'gone')),
+  checks       jsonb,
+  links        int[],
+  first_seen   timestamptz,
+  last_changed timestamptz,
+  last_checked timestamptz
+);
+
 -- Retention for the run logs: deletes triage.runs and triage.watch_runs rows
 -- started more than 90 days ago, R11 render requests (with their renders,
--- by cascade) requested more than 30 days ago, and local-model results and
--- jobs more than 30 days old, and returns the counts. The heartbeat calls it
+-- by cascade) requested more than 30 days ago, local-model results and jobs
+-- more than 30 days old, and dashboard items gone for more than 30 days, and
+-- returns the counts. The heartbeat calls it
 -- at most once a day. Runs as its owner, so the triage role needs EXECUTE
 -- only (roles.sql), and has no DELETE on any table.
 -- verdicts.run_id and publications.run_id are ON DELETE SET NULL;
@@ -332,6 +352,7 @@ DECLARE
   render_requests_deleted bigint;
   model_results_deleted   bigint;
   model_jobs_deleted      bigint;
+  dashboard_items_deleted bigint;
 BEGIN
   DELETE FROM triage.runs WHERE started < now() - interval '90 days';
   GET DIAGNOSTICS runs_deleted = ROW_COUNT;
@@ -343,10 +364,12 @@ BEGIN
   GET DIAGNOSTICS model_results_deleted = ROW_COUNT;
   DELETE FROM triage.model_jobs WHERE created < now() - interval '30 days';
   GET DIAGNOSTICS model_jobs_deleted = ROW_COUNT;
-  RAISE LOG 'triage.prune_runs: deleted % runs, % watch_runs, % render_requests, % model_results, % model_jobs',
-    runs_deleted, watch_runs_deleted, render_requests_deleted, model_results_deleted, model_jobs_deleted;
+  DELETE FROM triage.dashboard_items WHERE state = 'gone' AND last_changed < now() - interval '30 days';
+  GET DIAGNOSTICS dashboard_items_deleted = ROW_COUNT;
+  RAISE LOG 'triage.prune_runs: deleted % runs, % watch_runs, % render_requests, % model_results, % model_jobs, % dashboard_items',
+    runs_deleted, watch_runs_deleted, render_requests_deleted, model_results_deleted, model_jobs_deleted, dashboard_items_deleted;
   RETURN jsonb_build_object('runs', runs_deleted, 'watch_runs', watch_runs_deleted, 'render_requests', render_requests_deleted,
-    'model_results', model_results_deleted, 'model_jobs', model_jobs_deleted);
+    'model_results', model_results_deleted, 'model_jobs', model_jobs_deleted, 'dashboard_items', dashboard_items_deleted);
 END
 $$;
 
