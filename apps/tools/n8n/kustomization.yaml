@@ -26,8 +26,17 @@ configMapGenerator:
       - workflows/triage-cluster-version.json
       - workflows/triage-publish.json
       - workflows/triage-alert.json
-      - workflows/triage-watch.json
       - workflows/triage-model-hook.json
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled
+  # A second ConfigMap: four workflows carry a copy of rules.js, and together
+  # they pass the 1 MiB limit. The deployment mounts both at one path.
+  - name: n8n-workflows-2
+    namespace: tools
+    files:
+      - workflows/triage-watch.json
+      - workflows/triage-dashboard.json
     options:
       annotations:
         kustomize.toolkit.fluxcd.io/substitute: disabled

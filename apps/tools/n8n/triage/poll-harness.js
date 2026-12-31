@@ -164,6 +164,7 @@ function startRun(db, repo, ruleset, configText, patterns, configSha) {
       run_id: run.id, ruleset, repo, list_etag: null, config_body: configText, config_sha: sha, patterns,
       rules_drift: rd,
       rules_drift_etag: rd && rd.config_sha === sha && typeof rd.drift === 'boolean' ? rd.etag || null : null,
+      dashboard_etag: ((db.heartbeat['dashboard-etag'] || {}).detail || {}).etag || null,
       seen: Array.from(seen), previous: {}, publications: pubs, sha_seen: shaSeen, head_recorded: recorded, current_verdicts: current,
       merger_merges: (db.merges || []).map((m) => ({ repo: m.repo, pr: m.pr, merge_sha: m.merge_sha, path: m.path })),
       failed_watches: (db.watches || []).filter((w) => ['failed', 'timeout'].includes(w.status))
@@ -387,8 +388,8 @@ async function runPoll(opts) {
   assert.equal(runItem.kind, 'run');
 
   // Branches in canvas order (executionOrder v1): verdicts, plans, render
-  // requests, rules drift, the model queue, run summary.
-  assert.deepEqual(next(POLL, 'Triage'), ['Verdicts only', 'Plans only', 'Render requests only', 'Rules drift only', 'Model queue only', 'Run summary only']);
+  // requests, rules drift, the model queue, run summary, the Dashboard watch.
+  assert.deepEqual(next(POLL, 'Triage'), ['Verdicts only', 'Plans only', 'Render requests only', 'Rules drift only', 'Model queue only', 'Run summary only', 'Dashboard watch only']);
   const tys = next(POLL, 'Triage').map((n) => nodeOf(POLL, n).position[1]);
   assert.deepEqual(tys.slice().sort((a, b) => a - b), tys, 'branches top to bottom');
 
@@ -493,8 +494,25 @@ async function runPoll(opts) {
   else if (outcomes.includes('published')) publish = 'published';
   else publish = 'no-op';
   Object.assign(start.run, { finished: iso(db.clock), ok: ok && publish !== 'failed', publish, list_etags: publish === 'failed' ? {} : JSON.parse(etags), drift: JSON.parse(driftJson) });
+  // Dashboard watch: one conditional GET, and on a 200 the ETag is stored and the watch called.
+  const dashboardRuns = [];
+  const watchItems = out.Triage.filter((i) => i.json.kind === 'dashboard_watch');
+  assert.ok(watchItems.length <= 1, 'at most one Dashboard watch item per run');
+  out['Dashboard watch only'] = watchItems;
+  assert.deepEqual(next(POLL, 'Dashboard watch only'), ['Dashboard issue']);
+  if (watchItems.length) {
+    each('Dashboard issue', watchItems);
+    assert.deepEqual(next(POLL, 'Dashboard issue'), ['Dashboard changed?']);
+    if (ifResult(nodeOf(POLL, 'Dashboard changed?'), scope(out, out['Dashboard issue'][0].json, 0))) {
+      assert.deepEqual(next(POLL, 'Dashboard changed?'), ['Record dashboard ETag']);
+      const [etag] = param(nodeOf(POLL, 'Record dashboard ETag').parameters.options.queryReplacement, scope(out, out['Dashboard issue'][0].json, 0));
+      db.heartbeat['dashboard-etag'] = { last_success: iso(db.clock), checked: iso(db.clock), detail: { etag: etag || null } };
+      assert.deepEqual(next(POLL, 'Record dashboard ETag'), ['Run dashboard watch']);
+      dashboardRuns.push(nodeOf(POLL, 'Run dashboard watch').parameters.workflowId);
+    }
+  }
   db.clock += 15 * 60 * 1000;
-  return { run: start.run, runItem, plans: plans.map((p) => p.json.plan), calls, alerts, out };
+  return { run: start.run, runItem, plans: plans.map((p) => p.json.plan), calls, alerts, dashboardRuns, out };
 }
 
 module.exports = { POLL, PUBLISH, nodeOf, param, ifResult, scope, http, code, newDb, startRun, readRenders, queueRender, finishRender, runPublish, runPoll, iso, modelResultsAwaiting, modelMissing, modelQueueSync, modelHeads };

@@ -20,7 +20,7 @@ them up.
 | `Deployment n8n` | One replica, `Recreate`, runs as UID/GID 1000. `/home/node/.n8n` is on PVC `n8n-data` (1Gi). Binary data is on a 16Mi memory-backed `emptyDir`. |
 | `Deployment n8n-db` + `Service n8n-db` | Postgres 17, database and user `n8n`, data on PVC `n8n-db` (5Gi). No service-account token mounted. |
 | `ConfigMap n8n-env` | Non-secret env only: database coordinates, public URL, proxy hops, timezone, telemetry off, community packages off, env access from nodes blocked, execution pruning after 7 days or 2000 executions. |
-| `ConfigMap n8n-workflows-<hash>`, `n8n-triage-<hash>`, `n8n-credentials-<hash>` | Generated from `workflows/`, `triage/` and `credentials/`. A change to any file changes the hash, which rolls the pod. See below. |
+| `ConfigMap n8n-workflows-<hash>`, `n8n-workflows-2-<hash>`, `n8n-triage-<hash>`, `n8n-credentials-<hash>` | Generated from `workflows/`, `triage/` and `credentials/`. A change to any file changes the hash, which rolls the pod. See below. |
 | `ExternalSecret n8n-secrets` | Every secret value. See below. |
 | `Service n8n` + `IngressRoute n8n` | ClusterIP on 5678, routed at `n8n.inf.${PERSONAL_DOMAIN}` on `websecure` with the wildcard `.inf` certificate and the namespace's `default-headers` Middleware. |
 | `ServiceAccount n8n` + `ClusterRoleBinding n8n-view` | Read-only cluster identity. See below. |
@@ -203,15 +203,21 @@ A workflow added in the UI and never committed survives restarts, because import
 only touches the IDs in Git. Don't rely on that: it isn't backed by Git, only by the
 volume backups.
 
-The two ConfigMaps that hold JavaScript (`n8n-workflows`, `n8n-triage`) carry
+The workflows are split over two ConfigMaps, `n8n-workflows` and
+`n8n-workflows-2`, because four of them carry a copy of `rules.js` and one
+ConfigMap holds 1 MiB. The Deployment mounts both at one path, and
+`dashboard.test.js` checks each one's size and that every file is in one of them.
+
+The ConfigMaps that hold JavaScript (those two and `n8n-triage`) carry
 `kustomize.toolkit.fluxcd.io/substitute: disabled`. Without it, Flux postBuild
 substitution turns every JS template literal `${...}` into an empty string.
 
 ### Triage rules code
 
 The check logic is one plain JS module, `triage/rules.js`: pure functions, no n8n
-APIs, with network access passed in. The poll workflow's `Triage` Code node and
-the watcher's `Watch` Code node each carry a verbatim copy between
+APIs, with network access passed in. The poll workflow's `Triage` Code node, the
+watcher's `Watch`, the model hook's `Model hook` and the Dashboard watch's
+`Dashboard` each carry a verbatim copy between
 `BEGIN rules.js` / `END rules.js` markers, followed by a short driver. The other
 Code nodes only build URLs or reshape items; none decides a verdict or a write. Before
 pushing a change to either:
@@ -265,13 +271,14 @@ password, revokes everything and grants back exactly:
 | `triage.heartbeat` | `SELECT`, `INSERT`, `UPDATE` | heartbeat upsert |
 | `triage.alert_target` | `SELECT` | `TriageAlertV01` |
 | `triage.watches`, `triage.watch_cursor`, `triage.watch_runs` | `SELECT`, `INSERT`, `UPDATE` | the [watcher](#r10-post-merge-watch) |
+| `triage.dashboard_items` | `SELECT`, `INSERT`, `UPDATE` | the [Dashboard watch](#dependency-dashboard-watch-shadow) |
 | `triage.render_requests` | `SELECT`, `INSERT` | [R11](#r11-rendered-chart-diff): Queue render, Renders |
 | `triage.renders` | `SELECT` | R11: Renders |
 | the five `id` sequences | `USAGE` | inserts |
 | function `triage.prune_runs()` | `EXECUTE` | heartbeat Retention |
 
 No `DELETE`: the one delete is `prune_runs()`, a `SECURITY DEFINER` function with a
-pinned `search_path` and a fixed 90-day cutoff, run as its owner. No DDL, and nothing in `public`, where n8n's tables live and where
+pinned `search_path` and fixed cutoffs, run as its owner. No DDL, and nothing in `public`, where n8n's tables live and where
 `PUBLIC` has no table privileges. The role is `NOSUPERUSER NOCREATEDB
 NOCREATEROLE NOINHERIT` with a 10-connection limit. A manual grant is reset on the
 next pod start. Admin work, such as finalising a verdict (see
@@ -352,8 +359,10 @@ Every heartbeat run POSTs one JSON object to a Home Assistant webhook:
 ```
 
 `stale` is true when no poll run has succeeded in 2 hours, or no watcher run in
-`watch_stale_min` minutes (30). Before the watcher's first run, that clock starts
-when the pod loaded the config. Home Assistant alerts on two
+`watch_stale_min` minutes (30), or no [Dashboard
+watch](#dependency-dashboard-watch-shadow) run in 26 hours while `dashboard_mode`
+isn't `off`. Before the watcher's or the Dashboard watch's first run, that clock
+starts when the pod loaded the config. Home Assistant alerts on two
 things: a ping that says `stale`, and no ping at all for longer than a couple of
 intervals, which means n8n itself is down. The receiver, the watchdog and the phone
 notification live in Home Assistant, outside this repo. `rules_drift` is the
@@ -1103,7 +1112,8 @@ and its network policy. The tables and the role stay behind, unused.
 ## Rules drift
 
 `config.yaml` mirrors `renovate.json` by hand: `gated` mirrors
-`dependencyDashboardApproval`, `caps` mirrors `allowedVersions` (`<X` only),
+`dependencyDashboardApproval`, `caps` mirrors `allowedVersions` (`<X` only), and
+so does `dashboard_caps`, which adds what clears each cap,
 `one_minor_per_pr` mirrors `separateMultipleMinor`, and `groups` mirrors
 `groupName` (name and packages; the branch is config's own). A Renovate rule
 added without its mirror would leave R3 and R5 judging against stale rules.
@@ -1513,6 +1523,78 @@ next pod start.
 **Rollback** is `git revert`: the two tables and the four functions stay
 behind, unused, and so does the `triage-model-token` field.
 
+## Dependency Dashboard watch (shadow)
+
+Renovate holds some updates on its Dependency Dashboard issue: those that need
+approval, those waiting for their schedule and those whose PR was closed. The
+version caps in `renovate.json` hold others, with no line anywhere. Workflow
+`TriageDashboard01` (`PR triage: Dependency Dashboard watch`) looks at each one,
+works out whether it could go ahead, and stores the answer with its evidence in
+`triage.dashboard_items`.
+
+**Shadow writes to the database only.** No issue, comment, label, checkbox or
+Home Assistant call: every GitHub request is a GET, and `dashboard.test.js` fails
+on any node that could write. `dashboard_mode` is `off` or `shadow`; `on` is
+rejected until there is something for it to publish.
+
+**When it runs.** Daily at 21:40 UTC, and when the poll sees the issue's ETag
+change. The poll's part is one conditional GET per run. It stores the new ETag
+(heartbeat row `dashboard-etag`) before it calls the watch, so a change starts one
+run, not one every 15 minutes.
+
+**What it reads.** The issue, found by title and Renovate's login; `renovate.json`
+and the files that pin a held update, on the default branch; each source
+repository's releases and security advisories (the newest 100 of each); the Helm
+indexes; the endoflife.date API; and the cluster's `/version`, through
+`TriageClusterV01`. `DASHBOARD_SOURCES` in `rules.js` maps a package to its source
+repository and EOL product.
+
+**The checks.** Each gives a result and a list of `{source, etag_or_sha, value}`.
+With no evidence the result is `not-run`, never a pass.
+
+| Check | Looks at |
+| --- | --- |
+| `age` | Days since the target's release, against `dashboard_min_age_days`. A `.0` minor or major waits for its first patch, or for `dashboard_first_patch_grace_days`. |
+| `support` | Whether the target's release line is supported, and advisories. One that covers the current version sets `priority` and changes nothing else; one that covers the target needs reading. |
+| `breaking` | Breaking-change markers in every release after the current version up to the target, and which of the fields they name appear in the repo's files. |
+| `prereqs` | A chart's `kubeVersion` against the cluster. For k3s, no skipped minor, and every pinned chart's `kubeVersion` against the **target** version. The packages in `one_minor_per_pr` move one minor at a time. |
+
+**The states**, worst first:
+
+| State | Meaning |
+| --- | --- |
+| `blocked` | A prerequisite isn't met, or a cap still holds. `checks.reason` says what it needs. |
+| `needs-reading` | A person reads the notes: there are markers, or a check couldn't run. No EOL source alone doesn't count. |
+| `wait` | Only time is missing. |
+| `ready` | All checks passed. That is a prompt to look, not an approval. |
+| `info` | Waiting for its schedule, its PR was closed, or nothing is released above the cap. |
+| `gone` | No longer on the Dashboard. `prune_runs()` deletes it after 30 days. |
+
+**Caps.** Each `allowedVersions` cap gets a row, key `cap:<package>`.
+`dashboard_caps` says what clears it: `cluster_minor_gte`, or `manual`, which never
+clears by itself. A cap with no entry is [rules drift](#rules-drift), and so is an
+entry with no cap. A cleared cap goes through the same four checks; lifting it is
+still a change to `renovate.json`. `dashboard_links` names the issues that track an
+update.
+
+**Each run checks itself.** A synthetic update with `BREAKING CHANGE` in its notes
+must come out `needs-reading`, and a synthetic cap whose condition is true must
+clear. If either is wrong, or the issue or `renovate.json` can't be read, the run
+is broken: it leaves every item as it was, doesn't move `last_success`, and fails
+its execution. The [dead-man](#dead-man) reports it after 26 hours.
+
+The `dashboard-watch` row of `triage.heartbeat` holds the last run: the count per
+state, the controls, the error if any, and `would_publish`, whether the list
+differs from the previous run's.
+
+```sh
+kubectl -n tools exec deploy/n8n-db -- psql -U n8n -d n8n -c \
+  "select key, current, target, state, links, checks ->> 'reason' as reason from triage.dashboard_items order by state, key;"
+```
+
+**Rollback** is `git revert`; the table and the two heartbeat rows stay behind,
+unused. `dashboard_mode: "off"` stops it without a revert.
+
 ## Upgrades
 
 - The n8n image is pinned to an exact version, and Renovate bumps it after a 7-day
@@ -1547,6 +1629,8 @@ behind, unused, and so does the `triage-model-token` field.
 - `triage.model_jobs` and `triage.model_results`: the local-model queue's
   working record. Open PRs are queued again on the next poll that reads them;
   past results are kept only by the volume backups.
+- `triage.dashboard_items`: the Dashboard watch's working record. The next run
+  rebuilds it, except `first_seen` and `last_changed`.
 - The laptop side of the [local-model review](#local-model-review-shadow): the
   model runtime and the client that claims jobs and posts results. A private
   record of how it's set up exists outside this repo.
