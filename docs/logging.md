@@ -93,8 +93,8 @@ Known limits:
 - **R3 also fires after a genuine recovery.** A release that failed and was then
   fixed matches for up to 30 minutes. Check the HelmRelease's `Ready` condition:
   if it is `True`, there is nothing to do.
-- **Only R8 alerts when Loki is down.** R1 to R4 treat a failed query as OK, so
-  an outage sends one alert and not five.
+- **Only R8 alerts when Loki is down.** R1 to R4 keep their last state when a
+  query fails, so an outage neither fires nor resolves them.
 - **R4 reads only the Flux controllers' pod logs.** Loki and Grafana log the
   query text, which contains the patterns, and would match themselves.
 

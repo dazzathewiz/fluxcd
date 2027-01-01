@@ -10,7 +10,7 @@ groups:
         condition: B
         for: 0s
         noDataState: OK
-        execErrState: OK
+        execErrState: KeepLast
         labels:
           severity: critical
           rule: R1
@@ -71,7 +71,7 @@ groups:
         condition: B
         for: 0s
         noDataState: OK
-        execErrState: OK
+        execErrState: KeepLast
         labels:
           severity: critical
           rule: R2
@@ -106,7 +106,7 @@ groups:
         condition: C
         for: 0s
         noDataState: OK
-        execErrState: OK
+        execErrState: KeepLast
         labels:
           severity: critical
           rule: R3
@@ -164,7 +164,7 @@ groups:
         condition: B
         for: 0s
         noDataState: OK
-        execErrState: OK
+        execErrState: KeepLast
         labels:
           severity: critical
           rule: R4
