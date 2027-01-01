@@ -1,0 +1,209 @@
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: grafana
+  namespace: flux-system
+spec:
+  interval: 1h
+  url: https://grafana.github.io/helm-charts
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: alloy
+  namespace: flux-system
+spec:
+  interval: 30m
+  releaseName: alloy
+  targetNamespace: logging
+  # Namespace is declared in namespace.yaml.
+  chart:
+    spec:
+      chart: alloy
+      version: 1.17.0
+      sourceRef:
+        kind: HelmRepository
+        name: grafana
+        namespace: flux-system
+      interval: 1h
+  timeout: 10m
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    crds:
+      create: false
+
+    # The chart's default role can read every Secret; these are all Alloy needs.
+    rbac:
+      rules:
+        - apiGroups: [""]
+          resources: ["pods"]
+          verbs: ["get", "list", "watch"]
+      clusterRules:
+        - apiGroups: [""]
+          resources: ["events"]
+          verbs: ["get", "list", "watch"]
+
+    controller:
+      type: daemonset
+      tolerations:
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+      volumes:
+        extra:
+          - name: positions
+            hostPath:
+              path: /var/lib/alloy
+              type: DirectoryOrCreate
+
+    alloy:
+      enableReporting: false
+      clustering:
+        enabled: true
+      # On the host, so a restarted pod resumes where it stopped.
+      storagePath: /var/lib/alloy
+      mounts:
+        varlog: true
+        extra:
+          - name: positions
+            mountPath: /var/lib/alloy
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          memory: 384Mi
+      configMap:
+        content: |
+          // Pod logs, read from this node's /var/log/pods.
+          discovery.kubernetes "pods" {
+            role = "pod"
+            selectors {
+              role  = "pod"
+              field = "spec.nodeName=" + sys.env("K8S_NODE_NAME")
+            }
+          }
+
+          discovery.relabel "pods" {
+            targets = discovery.kubernetes.pods.targets
+            rule {
+              source_labels = ["__meta_kubernetes_namespace"]
+              target_label  = "namespace"
+            }
+            rule {
+              source_labels = ["__meta_kubernetes_pod_name"]
+              target_label  = "pod"
+            }
+            rule {
+              source_labels = ["__meta_kubernetes_pod_container_name"]
+              target_label  = "container"
+            }
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name", "__meta_kubernetes_pod_label_app"]
+              regex         = ";*([^;]+).*"
+              target_label  = "app"
+            }
+            rule {
+              source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+              separator     = "/"
+              target_label  = "__path__"
+              replacement   = "/var/log/pods/*$1/*.log"
+            }
+          }
+
+          loki.source.file "pods" {
+            targets    = discovery.relabel.pods.output
+            forward_to = [loki.process.pods.receiver]
+            file_match {
+              enabled = true
+            }
+          }
+
+          loki.process "pods" {
+            forward_to = [loki.process.mask.receiver]
+            stage.cri { }
+            stage.static_labels {
+              values = { source = "pods" }
+            }
+            stage.label_drop {
+              values = ["filename"]
+            }
+          }
+
+          // Kubernetes events, written by one clustered instance.
+          loki.source.kubernetes_events "events" {
+            job_name   = "kubernetes-events"
+            log_format = "json"
+            forward_to = [loki.process.events.receiver]
+            clustering {
+              enabled = true
+            }
+          }
+
+          loki.process "events" {
+            forward_to = [loki.process.mask.receiver]
+            stage.static_labels {
+              values = { source = "events" }
+            }
+          }
+
+          // Drops debug lines and masks credentials. Each capture group is replaced.
+          loki.process "mask" {
+            forward_to = [loki.write.loki.receiver]
+            stage.drop {
+              expression          = `(?i)\b(?:level|lvl)["']?\s*[=:]\s*["']?debug\b`
+              drop_counter_reason = "debug"
+            }
+            stage.replace {
+              expression = `(?i)\bauthorization["'\\]*\s*[:=]\s*\[?["'\\]*((?:(?:bearer|basic|digest|token)\s+)?[^\s"',\\\]]+)`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `(?i)\b(?:bearer|basic)\s+([a-z0-9+/_.~=-]{16,})`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `(?i)x-plex-token["'\\]*\s*(?:[:=]|%3d)\s*\[?["'\\]*([^\s"'&,\\\]]+)`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `(?i)api[_-]?key["'\\]*\s*(?:[:=]|%3d)\s*\[?["'\\]*([^\s"'&,\\\]]+)`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `\b((?:AKIA|ASIA)[A-Z0-9]{16})\b`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `(?i)(?:secret|access)[_-]?(?:access[_-]?)?key(?:[_-]?id)?["'\\]*\s*[:=]\s*["'\\]*([a-z0-9/+=]{16,})`
+              replace    = "<masked>"
+            }
+            // A key block on one line, then the body lines of a multi-line block.
+            stage.replace {
+              expression = `(-----BEGIN [A-Z ]*PRIVATE KEY-----[^"]*)`
+              replace    = "<masked>"
+            }
+            stage.replace {
+              expression = `^\s*([A-Za-z0-9+/=]{60,76})\s*$`
+              replace    = "<masked>"
+            }
+          }
+
+          loki.write "loki" {
+            endpoint {
+              url       = "http://loki.logging.svc.cluster.local:3100/loki/api/v1/push"
+              tenant_id = "cloud"
+            }
+          }

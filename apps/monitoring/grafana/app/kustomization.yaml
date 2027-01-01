@@ -7,3 +7,20 @@ resources:
   - deployment.yaml
   - service.yaml
   - ingress.yaml
+# Grafana reads provisioning only at startup; the name hash rolls the pod on a change.
+configMapGenerator:
+  - name: grafana-provisioning-datasources
+    namespace: monitoring
+    files:
+      - provisioning/datasources/loki.yaml
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled
+  - name: grafana-provisioning-alerting
+    namespace: monitoring
+    files:
+      - provisioning/alerting/contact-points.yaml
+      - provisioning/alerting/logging-rules.yaml
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

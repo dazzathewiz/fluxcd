@@ -44,9 +44,27 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /var/lib/grafana/
+        - name: provisioning-datasources
+          mountPath: /etc/grafana/provisioning/datasources
+          readOnly: true
+        - name: provisioning-alerting
+          mountPath: /etc/grafana/provisioning/alerting
+          readOnly: true
+        - name: slack-critical
+          mountPath: /etc/grafana/secrets/homelab-critical
+          readOnly: true
         ports:
           - containerPort: 3000
       volumes:
       - name: data
         persistentVolumeClaim:
           claimName: "${PV_CLAIM}"
+      - name: provisioning-datasources
+        configMap:
+          name: grafana-provisioning-datasources
+      - name: provisioning-alerting
+        configMap:
+          name: grafana-provisioning-alerting
+      - name: slack-critical
+        secret:
+          secretName: grafana-slack-critical

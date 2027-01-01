@@ -1,0 +1,138 @@
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: grafana-community
+  namespace: flux-system
+spec:
+  type: oci
+  interval: 1h
+  url: oci://ghcr.io/grafana-community/helm-charts
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: loki
+  namespace: flux-system
+spec:
+  interval: 30m
+  releaseName: loki
+  targetNamespace: logging
+  # Namespace is declared in namespace.yaml.
+  chart:
+    spec:
+      chart: loki
+      version: 22.8.3
+      sourceRef:
+        kind: HelmRepository
+        name: grafana-community
+        namespace: flux-system
+      interval: 1h
+  timeout: 10m
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    deploymentMode: SingleBinary
+
+    loki:
+      auth_enabled: true
+      analytics:
+        reporting_enabled: false
+      commonConfig:
+        replication_factor: 1
+        ring:
+          kvstore:
+            store: inmemory
+      # One replica has no peers to join.
+      extraMemberlistConfig:
+        abort_if_cluster_join_fails: false
+      storage:
+        type: filesystem
+      schemaConfig:
+        configs:
+          - from: "2026-01-01"
+            store: tsdb
+            object_store: filesystem
+            schema: v13
+            index:
+              prefix: index_
+              period: 24h
+      compactor:
+        working_directory: /var/loki/compactor
+        retention_enabled: true
+        delete_request_store: filesystem
+      limits_config:
+        retention_period: 720h
+        ingestion_rate_mb: 2
+        ingestion_burst_size_mb: 4
+      # Per-tenant overrides. Tenants: docs/logging.md.
+      runtimeConfig:
+        overrides:
+          cloud:
+            ingestion_rate_mb: 4
+            ingestion_burst_size_mb: 8
+          local:
+            ingestion_rate_mb: 2
+            ingestion_burst_size_mb: 4
+          replay:
+            ingestion_rate_mb: 2
+            ingestion_burst_size_mb: 4
+            reject_old_samples: false
+
+    singleBinary:
+      replicas: 1
+      sidecar: false
+      podDisruptionBudget:
+        enabled: false
+      persistence:
+        size: 30Gi
+        storageClass: longhorn-diskencrypt-2r
+        # Any recurring-job label keeps the volume out of Longhorn's implicit
+        # `default` group. No RecurringJob uses the `none` group.
+        labels:
+          recurring-job.longhorn.io/source: enabled
+          recurring-job-group.longhorn.io/none: enabled
+      affinity:
+        podAntiAffinity: null
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+      resources:
+        requests:
+          cpu: 100m
+          memory: 512Mi
+        limits:
+          memory: 1536Mi
+
+    # Everything below is off: only the single binary runs.
+    write:
+      replicas: 0
+    read:
+      replicas: 0
+    backend:
+      replicas: 0
+    gateway:
+      enabled: false
+    memcached:
+      serviceAccount:
+        create: false
+    chunksCache:
+      enabled: false
+    resultsCache:
+      enabled: false
+    lokiCanary:
+      enabled: false
+    test:
+      enabled: false
+    ruler:
+      enabled: false
+    sidecar:
+      rules:
+        enabled: false
