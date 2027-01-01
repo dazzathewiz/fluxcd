@@ -1,0 +1,236 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: logging
+    folder: Logging
+    interval: 1m
+    rules:
+      - uid: logging-r1-flux-blocked
+        title: Flux chain blocked
+        condition: B
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        labels:
+          severity: critical
+          rule: R1
+        annotations:
+          summary: 'Kustomization {{ $labels.kustomization_namespace }}/{{ $labels.kustomization }} is blocked'
+          description: 'Its health check failed at least 3 times in 30 minutes: {{ $labels.line }}'
+        notification_settings: &critical
+          receiver: homelab-critical
+          group_by: [grafana_folder, alertname, kustomization, helmrelease, object]
+          group_wait: 30s
+          group_interval: 5m
+          repeat_interval: 4h
+        data:
+          - refId: A
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 1800, to: 0}
+            model:
+              refId: A
+              queryType: instant
+              editorMode: code
+              # Counted per Kustomization, then joined back to the distinct error lines.
+              expr: |-
+                sum by (kustomization, kustomization_namespace, line) (
+                  count_over_time(
+                    {source="pods", namespace="flux-system", app="kustomize-controller"}
+                      |~ `health check failed|timeout waiting for`
+                      | json kustomization="name", kustomization_namespace="namespace", level="level", error="error"
+                      | __error__="" | level="error"
+                      | label_format line=`{{ trunc 300 (regexReplaceAll "failed after [0-9a-zµ.]+" .error "failed") }}`
+                    [30m]
+                  )
+                )
+                and on (kustomization, kustomization_namespace)
+                (
+                  sum by (kustomization, kustomization_namespace) (
+                    count_over_time(
+                      {source="pods", namespace="flux-system", app="kustomize-controller"}
+                        |~ `health check failed|timeout waiting for`
+                        | json kustomization="name", kustomization_namespace="namespace", level="level"
+                        | __error__="" | level="error"
+                      [30m]
+                    )
+                  ) >= 3
+                )
+          - &above_zero
+            refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+
+      - uid: logging-r2-helm-failed
+        title: Helm release failed
+        condition: B
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        labels:
+          severity: critical
+          rule: R2
+        annotations:
+          summary: 'HelmRelease {{ $labels.helmrelease_namespace }}/{{ $labels.helmrelease }}: {{ $labels.reason }}'
+          description: '{{ $labels.line }}'
+        notification_settings: *critical
+        data:
+          - refId: A
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 1800, to: 0}
+            model:
+              refId: A
+              queryType: instant
+              editorMode: code
+              expr: |-
+                sum by (helmrelease, helmrelease_namespace, reason, line) (
+                  count_over_time(
+                    {source="events"}
+                      |~ `InstallFailed|UpgradeFailed|RollbackFailed`
+                      | json helmrelease="name", kind="kind", reason="reason", msg="msg"
+                      | __error__="" | kind="HelmRelease" | reason=~`InstallFailed|UpgradeFailed|RollbackFailed`
+                      | label_format helmrelease_namespace=namespace, line=`{{ trunc 300 (regexReplaceAll "(?s)\\s*Last Helm logs.*" .msg "") }}`
+                    [30m]
+                  )
+                )
+          - *above_zero
+
+      - uid: logging-r3-stale-condition
+        title: Stale HelmRelease condition
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        labels:
+          severity: critical
+          rule: R3
+        annotations:
+          summary: 'HelmRelease {{ $labels.helmrelease_namespace }}/{{ $labels.helmrelease }} may have a stale condition'
+          description: 'helm-controller logged "release in-sync with desired state" in the last 15 minutes, after a failure event in the last 30.'
+        notification_settings: *critical
+        data:
+          - refId: A
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 900, to: 0}
+            model:
+              refId: A
+              queryType: instant
+              editorMode: code
+              expr: |-
+                sum by (helmrelease, helmrelease_namespace) (
+                  count_over_time(
+                    {source="pods", namespace="flux-system", app="helm-controller"}
+                      |= `release in-sync with desired state`
+                      | json helmrelease="name", helmrelease_namespace="namespace"
+                      | __error__=""
+                    [15m]
+                  )
+                )
+          - refId: B
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 1800, to: 0}
+            model:
+              refId: B
+              queryType: instant
+              editorMode: code
+              expr: |-
+                sum by (helmrelease, helmrelease_namespace) (
+                  count_over_time(
+                    {source="events"}
+                      |~ `InstallFailed|UpgradeFailed|RollbackFailed`
+                      | json helmrelease="name", kind="kind", reason="reason"
+                      | __error__="" | kind="HelmRelease" | reason=~`InstallFailed|UpgradeFailed|RollbackFailed`
+                      | label_format helmrelease_namespace=namespace
+                    [30m]
+                  )
+                )
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: math
+              expression: $A > 0 && $B > 0
+
+      - uid: logging-r4-api-rejection
+        title: API rejection
+        condition: B
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        labels:
+          severity: critical
+          rule: R4
+        annotations:
+          summary: '{{ $labels.kind }} {{ $labels.object_namespace }}/{{ $labels.object }} was rejected'
+          description: '{{ $labels.line }}'
+        notification_settings: *critical
+        data:
+          - refId: A
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 1800, to: 0}
+            model:
+              refId: A
+              queryType: instant
+              editorMode: code
+              # Logs are limited to the Flux controllers: Loki and Grafana log these
+              # patterns themselves when they run this query.
+              expr: |-
+                sum by (kind, object, object_namespace, line) (
+                  count_over_time(
+                    {source="events"}
+                      |~ `x-kubernetes-validations|failed rule|evaluating rule|\bCEL\b|Invalid value|chart requires kubeVersion`
+                      | json object="name", kind="kind", msg="msg"
+                      | __error__=""
+                      | label_format object_namespace=namespace, line=`{{ trunc 300 .msg }}`
+                    [30m]
+                  )
+                )
+                or
+                sum by (kind, object, object_namespace, line) (
+                  count_over_time(
+                    {source="pods", namespace="flux-system", app=~".+-controller"}
+                      |~ `x-kubernetes-validations|failed rule|evaluating rule|\bCEL\b|Invalid value|chart requires kubeVersion`
+                      | json object="name", object_namespace="namespace", kind="controllerKind", level="level", error="error"
+                      | __error__="" | level="error"
+                      | label_format line=`{{ trunc 300 .error }}`
+                    [30m]
+                  )
+                )
+          - *above_zero
+
+      - uid: logging-r8-heartbeat
+        title: Log pipeline heartbeat
+        condition: B
+        for: 3m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          rule: R8
+        annotations:
+          summary: 'No logs from source {{ if $labels.source }}{{ $labels.source }}{{ else }}(Loki query failed){{ end }}'
+          description: 'Nothing arrived for 15 minutes, or Loki cannot be queried. Check Alloy and Loki in namespace logging.'
+        notification_settings: *critical
+        data:
+          - refId: A
+            datasourceUid: loki-cloud
+            queryType: instant
+            relativeTimeRange: {from: 900, to: 0}
+            model:
+              refId: A
+              queryType: instant
+              editorMode: code
+              expr: |-
+                absent_over_time({source="pods"}[15m])
+                or
+                absent_over_time({source="events"}[15m])
+          - *above_zero

@@ -1,0 +1,21 @@
+# Loki and Alloy. Nothing may depend on this. Details: docs/logging.md.
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: logging
+  namespace: flux-system
+spec:
+  # infra-configs provides StorageClass longhorn-diskencrypt-2r.
+  dependsOn:
+    - name: infra-configs
+  interval: 1h
+  retryInterval: 5m
+  timeout: 5m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./infrastructure/logging
+  # No postBuild: substitution would rewrite the $1 references in the Alloy config.
+  prune: true
+  wait: false
